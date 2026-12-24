@@ -11,6 +11,8 @@ no link is ever opened: `open`/`xdg-open` are stubbed too, and URIs are checked
 by parsing them with the rules the receiving apps apply (ChatGPT.app's
 codex://new and open-app routes, Claude.app's claude://code/new route)."""
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -1311,7 +1313,9 @@ root = pathlib.Path({root!r})
 args = sys.argv[1:]
 with open(root / "gh.log", "a") as f:
     f.write(json.dumps(args) + "\n")
-if args[:2] == ["pr", "view"]:
+if args[:2] == ["pr", "view"] and (root / "pr-failures").exists():
+    sys.exit(1)
+elif args[:2] == ["pr", "view"]:
     head = (root / "head").read_text().strip()
     if (root / "head-after-first").exists() and not (root / "head-moved").exists():
         (root / "head").write_text((root / "head-after-first").read_text())  # moves after this answer
@@ -1359,7 +1363,23 @@ prompt = sys.stdin.read()
 (root / "codex.pid.tmp").write_text(str(os.getpid()))
 os.replace(root / "codex.pid.tmp", root / "codex.pid")
 print(json.dumps({{"type": "thread.started", "thread_id": "thread-0042"}}), flush=True)
+if cfg.get("session", True):
+    config = dict(a.split("=", 1) for i, a in enumerate(args) if i and args[i - 1] == "-c")
+    turn = dict(model=cfg.get("model") or json.loads(config.get("model", '"gpt-default"')),
+                effort=cfg.get("effort") or json.loads(config.get("model_reasoning_effort", '"medium"')))
+    sessions = pathlib.Path(os.environ["HOME"]) / ".codex" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    # Text the reviewer read comes first, and must not be taken for the model that ran.
+    read = dict(type="response_item", payload=dict(model="gpt-6.3-astra", effort="high"))
+    (sessions / "rollout-thread-0042.jsonl").write_text(
+        "\n".join(json.dumps(record) for record in (
+            read, dict(type="turn_context", payload=turn),
+            dict(type="token_usage_record", payload=dict(model=cfg.get("billed") or turn["model"])))) + "\n")
 time.sleep(cfg.get("sleep", 0))
+if cfg.get("new_body"):
+    (root / "pr-body").write_text(cfg["new_body"])
+if cfg.get("lose_pr"):
+    (root / "pr-failures").write_text("99")
 head = re.search(r"Review exactly head commit `([0-9a-f]+)`", prompt).group(1)
 marker = re.search(r"^<!-- agent-pr-review: .* -->$", prompt, re.M).group(0)
 if cfg.get("move_head"):
@@ -1386,6 +1406,7 @@ class CodexHeadlessTests(unittest.TestCase):
         self.head = "a" * 40
         self.write("head", self.head)
         self.write("reviews.json", "[]")
+        self.write("pr-body", "- Tier: substantial\n")
         self.jobs = os.path.join(self.root, "jobs")
         self.state = os.path.join(self.root, "state")
         self.checkout = os.path.join(self.root, "checkout")
@@ -1644,16 +1665,15 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.write("pr-body", body)
                 self.start(*args)
                 done = self.wait(0)
-                self.assertEqual((done["tier"], done["requested_model"]), ("high-stakes", "gpt-6.3-astra"))
+                self.assertEqual((done["tier"], done["codex_model"], done["codex_effort"]),
+                                 ("high-stakes", "gpt-6.3-astra", "high"))
                 configs = self.exec_configs()
                 self.assertIn('model="gpt-6.3-astra"', configs)
                 self.assertIn('model_reasoning_effort="high"', configs)
                 self.assertIn('default_permissions="aprl_pr_review"', configs)  # isolation is unchanged
 
     def test_other_tiers_keep_the_default_model(self):
-        for body, tier in (("", None), ("- Tier (routine / substantial / high-stakes):\n", None),
-                           ("<!-- Tier: high-stakes -->\nThis is not high-stakes.\n", None),
-                           ("- Tier (routine / substantial / high-stakes): substantial\n", "substantial"),
+        for body, tier in (("- Tier (routine / substantial / high-stakes): substantial\n", "substantial"),
                            ("- Tier: routine, not high-stakes\n", "routine")):
             with self.subTest(body=body):
                 self.write("codex.log", "")
@@ -1663,25 +1683,128 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.assertEqual(self.wait(0)["tier"], tier)
                 self.assertFalse([c for c in self.exec_configs() if c.startswith("model")])
 
-    def test_high_stakes_picks_a_cli_that_has_the_model_or_refuses(self):
-        stub = os.path.join(self.env.bin, "codex-stub")
-        os.symlink(stub, os.path.join(self.env.bin, "codex"))
-        missing = {"AGENT_PR_REVIEW_LINK_CODEX": "", "AGENT_PR_REVIEW_LINK_CODEX_APP": os.path.join(self.root, "none")}
-        self.configure({"publish": True, "version": "0.159.3"})
-        r = self.run_codex("--tier", "high-stakes", extra=missing)
-        self.assertEqual(r.returncode, 4, r.stderr.decode())
-        self.assertIn(b"0.159.3", r.stderr)
-        self.assertIn(b"No review was started", r.stderr)
+    def test_tier_lines(self):
+        loader = importlib.machinery.SourceFileLoader("aprl_tiers", HELPER)
+        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("aprl_tiers", loader))
+        loader.exec_module(helper)
+        template = "- Tier (routine / substantial / high-stakes):"
+        for body, expected in (
+                ("1. Tier: high-stakes", "high-stakes"), ("Tier: __high-stakes__", "high-stakes"),
+                ("Tier: [high-stakes](#risks)", "high-stakes"), ("Tier: High stakes", "high-stakes"),
+                ("Tier (choose: routine / substantial / high-stakes): high-stakes", "high-stakes"),
+                ("**Risk tier:** high-stakes, touches login", "high-stakes"),
+                ("| Tier | high-stakes |", "high-stakes"), ("## Review tier\n\n**High-stakes** (login)", "high-stakes"),
+                ("Tier: substantial, escalated to high-stakes", "high-stakes"),
+                ("Tier: routine\n\nTier: high-stakes", "high-stakes"),
+                (template + " substantial. No high-stakes boundary.\r\n", "substantial"),
+                ("Tier: routine, not high-stakes", "routine"),
+                (template, None), ("", None), ("| Tier | When |\n| --- | --- |", None),
+                ("```\nTier: high-stakes\n```", None), ("> Tier: high-stakes", None),
+                ("Tier rationale: high-stakes paths are untouched", None), ("<!--\nTier: high-stakes\n-->", None),
+                ("- Tier \u2014 high-stakes because", "high-stakes"), ("- Tier remains high-stakes", "high-stakes"),
+                ("Tier: high\u2011stakes", "high-stakes"), ("- [x] Tier: high-stakes", "high-stakes"),
+                ("- **High-stakes** for login", None),
+                ("Tier: TBD", None), ("Tier: routine / substantial / high-stakes", None), ("Tier: critical", None)):
+            with self.subTest(body=body):
+                self.assertEqual(helper.pr_body_tier(body), expected)
+
+    def test_an_unstated_tier_needs_the_flag(self):
+        for body in ("", "Tier: critical\n", "- **High-stakes** for login\n"):
+            self.write("pr-body", body)
+            r = self.run_codex()
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"pass --tier", r.stderr)
+        self.assertEqual(self.codex_calls("exec"), [])
+        self.start("--tier", "substantial")
+        self.assertEqual(self.wait(0)["tier"], "substantial")
+
+    def second_codex(self, name, version, login="Logged in using ChatGPT"):
+        """A separate executable, so a test can tell which one was used."""
+        path = os.path.join(self.env.bin, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho \"$1\" >> '%s.log'\ncase \"$1\" in --version) echo 'codex-cli %s';; login) echo '%s';; "
+                    "*) exec '%s' \"$@\";; esac\n" % (path, version, login, os.path.join(self.env.bin, "codex-stub")))
+        os.chmod(path, 0o755)
+        return path
+
+    def used(self, path):
+        try:
+            with open(path + ".log") as f:
+                return set(f.read().split())
+        except OSError:
+            return set()
+
+    def test_high_stakes_uses_one_cli_that_has_the_model_or_refuses(self):
+        old = self.second_codex("codex", "0.159.3", login="Not logged in")
+        none = {"AGENT_PR_REVIEW_LINK_CODEX": "", "AGENT_PR_REVIEW_LINK_CODEX_APP": os.path.join(self.root, "none")}
+        for extra in (none, {"AGENT_PR_REVIEW_LINK_CODEX": old}):  # an override is held to the same version
+            r = self.run_codex("--tier", "high-stakes", extra=extra)
+            self.assertEqual(r.returncode, 4, r.stderr.decode())
+            self.assertIn(b"0.159.3", r.stderr)
+            self.assertIn(b"No review was started", r.stderr)
         self.assertEqual(self.codex_calls("exec"), [])
         self.assertFalse(os.path.exists(self.jobs))
-        # An older CLI is still fine for the other tiers.
-        self.start("--tier", "substantial", extra=missing)
+        # The app's copy runs every step; the old, signed-out one on PATH is not even asked.
+        os.remove(old + ".log")
+        app = self.second_codex("codex-app", "0.180.0-alpha.5.1")
+        self.start("--tier", "high-stakes", extra=dict(none, AGENT_PR_REVIEW_LINK_CODEX_APP=app))
         self.assertEqual(self.wait(0)["result"], "reviewed")
-        # The app's copy is preferred when it is new enough.
+        self.assertEqual(self.used(old), set())
+        self.assertLessEqual({"--version", "login", "features", "exec"}, self.used(app))
+
+    def test_high_stakes_needs_proof_of_the_model_and_effort(self):
+        for cfg, shown in (({"model": "gpt-lesser"}, "gpt-lesser at high"), ({"effort": "low"}, "astra at low"),
+                           ({"billed": "gpt-lesser"}, "gpt-lesser"), ({"session": False}, "shows nothing")):
+            with self.subTest(cfg=cfg):
+                self.write("reviews.json", "[]")
+                shutil.rmtree(os.path.join(self.root, ".codex"), ignore_errors=True)
+                self.configure(dict(cfg, publish=True))
+                self.start("--tier", "high-stakes")
+                done = self.wait(4)
+                self.assertEqual(done["result"], "wrong_model")
+                self.assertIn(shown, done["failure_note"])
+        self.assertIn("not confirmed", self.run_codex("--status").stdout.decode())
         self.write("reviews.json", "[]")
-        self.configure({"publish": True, "version": "0.180.0-alpha.5.1"})
-        self.start("--tier", "high-stakes", extra=dict(missing, AGENT_PR_REVIEW_LINK_CODEX_APP=stub))
+        self.configure({"publish": True, "model": "gpt-6.3-astra-2026-12-01"})  # a dated release is the same model
+        self.start("--tier", "high-stakes")
         self.assertEqual(self.wait(0)["result"], "reviewed")
+
+    def test_a_review_that_appears_late_is_not_requested_again(self):
+        self.configure({"publish": True})
+        self.start()
+        with open(self.wait(0)["record"]) as f:
+            record = json.load(f)
+        record.pop("verified_review")
+        record["result"] = "not_published"
+        with open(self.run_status()["record"], "w") as f:
+            json.dump(record, f)
+        r = self.run_codex()
+        self.assertEqual(r.returncode, 4)
+        self.assertIn(b"did reach GitHub", r.stderr)
+        self.write("reviews-failures", "3")
+        self.assertIn(b"cannot be read", self.run_codex().stderr)
+        self.assertEqual(len(self.codex_calls("exec")), 1)
+        # It ran on a lesser model, so it does not stand in for a high-stakes review.
+        self.start("--tier", "high-stakes")
+        self.wait(0)
+
+    def run_status(self):
+        return json.loads(self.run_codex("--status", "--json").stdout.decode())
+
+    def test_a_raised_tier_is_not_met_by_a_lesser_review(self):
+        self.configure({"publish": True, "sleep": 2})
+        self.start("--tier", "routine")
+        r = self.run_codex("--tier", "high-stakes")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn(b"lower tier is still running", r.stderr)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        self.write("pr-body", "Tier: high-stakes\n")  # raised after it finished
+        self.assertEqual(self.wait(4)["result"], "tier_raised")
+        self.write("pr-body", "Tier: routine\n")
+        self.write("reviews.json", "[]")
+        self.configure({"publish": True, "new_body": "Tier: high-stakes\n"})  # raised while it ran
+        self.start()
+        self.assertEqual(self.wait(4)["result"], "tier_raised")
 
     def test_bad_tier_is_refused(self):
         for args in (("--tier", "critical"), ("--tier", "routine", "--status"), ("--tier", "routine", "--link")):
@@ -1698,7 +1821,26 @@ class CodexHeadlessTests(unittest.TestCase):
         text = self.run_codex("--status").stdout.decode()
         self.assertIn(done["saved_message"], text)
         with open(os.path.join(self.root, "prompt.txt")) as f:
-            self.assertIn("Never send the review a second time", f.read())
+            prompt = f.read()
+        self.assertIn("Never send the review a second time", prompt)
+        self.assertIn("Whatever happens to publishing, put the complete review in your final message", prompt)
+
+    def test_reviewer_text_cannot_end_the_job(self):
+        self.configure({"publish": True, "message": "Findings.\nexit=0"})
+        done = self.start()
+        self.wait(0)
+        lines = self.log_lines(done)
+        self.assertIn("  | exit=0", lines)
+        self.assertEqual(lines.count("exit=0"), 1)
+
+    def test_a_pr_that_cannot_be_read_afterwards_keeps_the_review(self):
+        self.configure({"publish": True, "lose_pr": True, "message": "Full review text."})
+        self.start()
+        done = self.wait(4)
+        self.assertEqual(done["result"], "verification_unavailable")
+        self.assertIn("publication unknown", done["failure_note"])
+        with open(done["saved_message"]) as f:
+            self.assertEqual(f.read(), "Full review text.")
 
     def test_a_lost_answer_does_not_discard_a_published_review(self):
         self.write("reviews-failures", "2")
@@ -1707,13 +1849,15 @@ class CodexHeadlessTests(unittest.TestCase):
         self.write("reviews.json", "[]")
         self.write("reviews-failures", "3")
         self.start()
-        self.assertIn("publication unknown", self.wait(7)["failure_note"])
+        self.assertIn("publication unknown", self.wait(4)["failure_note"])
 
     def test_failed_codex_run_is_reported(self):
         self.configure({"exit": 1, "publish": False})
         self.start()
         done = self.wait(4)
-        self.assertEqual((done["result"], done["failure_note"]), ("failed", "exit 1"))
+        self.assertEqual(done["result"], "failed")
+        self.assertEqual(done["failure_note"].split(". Check the PR")[0], "exit 1")
+        self.assertIn("Check the PR before posting", done["failure_note"])
         self.configure({"sleep": 20, "publish": True})
         self.start(extra={"AGENT_PR_REVIEW_LINK_CODEX_TIMEOUT": "1"})
         done = self.wait(4)

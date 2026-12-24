@@ -45,10 +45,10 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      head.
      A high-stakes PR is reviewed by GPT-6.3 Astra at high effort. The job reads
      the tier from the PR description's `Tier:` line, or from
-     `--tier routine|substantial|high-stakes`, and uses the higher. Pass `--tier`
-     if the description has no such line; the output shows the tier it used. It
-     refuses to start if no installed Codex CLI supports the model, and never
-     falls back to a lesser one.
+     `--tier routine|substantial|high-stakes`, and uses the higher. Pass
+     `--tier` whenever you know it. The job refuses to start if it finds no tier,
+     or if no installed Codex CLI supports the high-stakes model, and never falls
+     back to a lesser one.
      `--interactive` (formerly `--open`, which still works) is the opt-out. It
      opens the Codex app with the request typed in, and nothing is sent until the
      user presses Enter.
@@ -65,7 +65,10 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    - 7: no published review on the expected head carries the run's marker.
    - 8: the background job failed to start.
    - 4: any other operational failure, including a failed or timed-out Codex
-     run, no Codex CLI that supports the high-stakes model, or `wrong_model`.
+     run, no Codex CLI that supports the high-stakes model, `wrong_model` (Codex's session record does not show the
+     required model and effort), `tier_raised` (the PR became high-stakes after a
+     lesser review), or `verification_unavailable` (GitHub could not be read, so
+     publication is unknown).
 
    If a finished review could not be confirmed on GitHub, the status names the
    file with the reviewer's saved final message. Check the PR first, because the
