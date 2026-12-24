@@ -1385,7 +1385,8 @@ marker = re.search(r"^<!-- agent-pr-review: .* -->$", prompt, re.M).group(0)
 if cfg.get("move_head"):
     (root / "head").write_text(cfg["move_head"])
 if cfg.get("publish"):
-    (root / "reviews.json").write_text(json.dumps([{{
+    earlier = json.loads((root / "reviews.json").read_text())
+    (root / "reviews.json").write_text(json.dumps(earlier + [{{
         "body": "Summary.\n" + marker, "commit_id": cfg.get("publish_head", head), "state": cfg.get("publish_state", "COMMENTED"),
         "submitted_at": "2026-10-26T00:00:00Z", "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-1",
         "user": {{"login": "reviewer"}}, "id": 1}}]))
@@ -1694,7 +1695,13 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier (choose: routine / substantial / high-stakes): high-stakes", "high-stakes"),
                 ("**Risk tier:** high-stakes, touches login", "high-stakes"),
                 ("| Tier | high-stakes |", "high-stakes"), ("## Review tier\n\n**High-stakes** (login)", "high-stakes"),
-                ("Tier: substantial, escalated to high-stakes", "high-stakes"),
+                ("Tier: substantial \u2192 high-stakes", None), ("Tier: routine for docs, high-stakes for login", None),
+                ("Tier: routine or high-stakes\n\nTier: routine", None),
+                ("Tier: substantial (now high-stakes)\n\nTier: high-stakes", "high-stakes"),
+                ("Tier: high-stakes / authentication", "high-stakes"),
+                ("Tier: routine, not escalated to high-stakes", "routine"),
+                ("## Review tier\n\n- [ ] Routine\n- [ ] Substantial\n- [x] High-stakes", "high-stakes"),
+                ("- [ ] Tier: routine", None),
                 ("Tier: routine\n\nTier: high-stakes", "high-stakes"),
                 (template + " substantial. No high-stakes boundary.\r\n", "substantial"),
                 ("Tier: routine, not high-stakes", "routine"),
@@ -1817,7 +1824,7 @@ class CodexHeadlessTests(unittest.TestCase):
         done = self.wait(7)
         with open(done["saved_message"]) as f:
             self.assertIn("a.php:3 is wrong", f.read())
-        self.assertIn("Check the PR before posting", done["failure_note"])
+        self.assertIn("check the PR before posting", done["failure_note"])
         text = self.run_codex("--status").stdout.decode()
         self.assertIn(done["saved_message"], text)
         with open(os.path.join(self.root, "prompt.txt")) as f:
@@ -1838,16 +1845,55 @@ class CodexHeadlessTests(unittest.TestCase):
         self.start()
         done = self.wait(4)
         self.assertEqual(done["result"], "verification_unavailable")
-        self.assertIn("publication unknown", done["failure_note"])
+        self.assertIn("review was published", done["failure_note"])
         with open(done["saved_message"]) as f:
             self.assertEqual(f.read(), "Full review text.")
+        os.remove(os.path.join(self.root, "pr-failures"))  # GitHub is back
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        self.assertEqual(len(self.codex_calls("exec")), 1)
+
+    def test_a_review_posted_before_a_failure_is_not_requested_again(self):
+        self.configure({"publish": True, "exit": 1})
+        self.start()
+        done = self.wait(0)
+        self.assertEqual((done["result"], done["exit_code"]), ("reviewed", 0))
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+        # High-stakes on the same head still needs its own review.
+        self.configure({"publish": True})
+        self.start("--tier", "high-stakes")
+        self.assertEqual(self.wait(0)["tier"], "high-stakes")
+        self.assertEqual(len(json.loads(open(os.path.join(self.root, "reviews.json")).read())), 2)
+
+    def test_an_earlier_unconfirmed_run_is_not_forgotten(self):
+        self.configure({"publish": True})
+        self.start()
+        self.wait(0)
+        with open(os.path.join(self.root, "reviews.json")) as f:
+            posted = f.read()
+        record = self.run_status()["record"]
+        with open(record) as f:
+            job = json.load(f)
+        # As a job killed after Codex posted leaves it: started, with no thread id and no result.
+        for key in ("verified_review", "codex_thread_id"):
+            job.pop(key)
+        job["result"] = "interrupted"
+        with open(record, "w") as f:
+            json.dump(job, f)
+        self.write("reviews.json", "[]")
+        self.configure({"publish": False})
+        self.start()  # nothing visible yet, so a new run is allowed, and it posts nothing
+        self.assertEqual(self.wait(7)["result"], "not_published")
+        self.write("reviews.json", posted)  # now the first one appears
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
 
     def test_a_lost_answer_does_not_discard_a_published_review(self):
         self.write("reviews-failures", "2")
         self.start()
         self.assertEqual(self.wait(0)["result"], "reviewed")
         self.write("reviews.json", "[]")
-        self.write("reviews-failures", "3")
+        self.write("reviews-failures", "99")
         self.start()
         self.assertIn("publication unknown", self.wait(4)["failure_note"])
 
@@ -1856,8 +1902,8 @@ class CodexHeadlessTests(unittest.TestCase):
         self.start()
         done = self.wait(4)
         self.assertEqual(done["result"], "failed")
-        self.assertEqual(done["failure_note"].split(". Check the PR")[0], "exit 1")
-        self.assertIn("Check the PR before posting", done["failure_note"])
+        self.assertEqual(done["failure_note"].split("; check the PR")[0], "exit 1")
+        self.assertIn("check the PR before posting", done["failure_note"])
         self.configure({"sleep": 20, "publish": True})
         self.start(extra={"AGENT_PR_REVIEW_LINK_CODEX_TIMEOUT": "1"})
         done = self.wait(4)

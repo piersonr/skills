@@ -205,8 +205,9 @@ PR_CODEX_DISABLED_FEATURES = tuple(name for name in QA_CODEX_DISABLED_FEATURES i
     "multi_agent_v2", "plugin_sharing", "skill_mcp_dependency_install", "tool_suggest")
 TIERS = ("routine", "substantial", "high-stakes")
 TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|=\u2013\u2014-]| is | remains ) ?(.*))?$", re.I)
-TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/)", re.I)
-TIER_RAISED_RE = re.compile(r"\b(?:escalat|rais|upgrad|treat)\w*\b[^.]{0,40}\bhigh[- ]?stakes\b", re.I)
+TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
+HIGH_STAKES_RE = re.compile(r"\bhigh[- ]?stakes\b", re.I)
+NOT_HIGH_STAKES_RE = re.compile(r"\b(?:not|no|non|never|without|below)\b[^.;,]{0,40}\bhigh[- ]?stakes\b", re.I)
 HIGH_STAKES_MODEL = "gpt-6.3-astra"
 HIGH_STAKES_EFFORT = "high"
 HIGH_STAKES_MIN_CODEX = (0, 180, 0)
@@ -357,9 +358,10 @@ def pr_body_tier(body):
     """The highest tier a PR description's own Tier lines name, or None.
 
     None never means routine: descriptions word this in too many ways to read them all,
-    so a review does not start until the caller names the tier. Comments, code blocks
-    and quotes are examples or history, not declarations."""
-    named, fence, heading = [], None, False
+    so a review does not start until the caller names the tier. That includes a line that
+    names a lower tier and also mentions high-stakes. Comments, code blocks, quotes and
+    unticked boxes are not declarations."""
+    named, mixed, fence, heading = [], False, None, False
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
         mark = re.match(r"^\s*(```|~~~)", line)
@@ -370,8 +372,11 @@ def pr_body_tier(body):
             continue
         text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
         text = re.sub(r"[*_`]+", "", text).strip()
-        text = " ".join(re.sub(r"^(?:[-+|]|\d+[.)]|#{1,6})\s*(?:\[[ xX]\]\s*)?", "", text).split())
-        if not text:
+        text = " ".join(re.sub(r"^(?:[-+|]|\d+[.)]|#{1,6})\s*", "", text).split())
+        box = re.match(r"^\[([ xX]?)\] ?", text)
+        if box:
+            text = text[box.end():]
+        if not text or (box and box.group(1) not in ("x", "X")):
             continue
         label = TIER_LABEL_RE.match(text)
         separator, value = label.groups() if label else (None, text if heading else None)
@@ -380,8 +385,11 @@ def pr_body_tier(body):
             continue
         match = TIER_VALUE_RE.match(value)
         if match:
-            tier = (match.group(1) or "high-stakes").lower()
-            named.append("high-stakes" if TIER_RAISED_RE.search(value) else tier)
+            named.append((match.group(1) or "high-stakes").lower())
+        if HIGH_STAKES_RE.search(NOT_HIGH_STAKES_RE.sub("", value)):
+            mixed = True
+    if mixed and "high-stakes" not in named:
+        return None
     return max(named, key=TIERS.index) if named else None
 
 
@@ -1981,6 +1989,9 @@ def job_start_expired(job):
     return age > PR_JOB_START_WAIT_SECONDS + 20
 
 
+CHECK_FIRST = "check the PR before posting anything: an unconfirmed review may still appear"
+
+
 def codex_job_summary(prefix):
     # The job writes its record, then its exit line, then exits, so read in the reverse order:
     # a live check before an absent exit line, and an exit line before the record it vouches for.
@@ -2004,6 +2015,8 @@ def codex_job_summary(prefix):
     if orphan:
         note = ((note + "; ") if note else "") + (
             "its Codex process (pid %s) may still be running and could still publish" % job["codex_pid"])
+    elif state == "interrupted" and job.get("reviewer_started"):
+        note = ((note + "; ") if note else "") + CHECK_FIRST
     return {
         "status": state,
         "result": result if state != "running" else None,
@@ -2086,6 +2099,17 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
         time.sleep(float(os.environ.get("AGENT_PR_REVIEW_LINK_POLL_SECONDS") or PR_WAIT_POLL_SECONDS))
         summary = codex_job_summary(prefix)
     code = summary["exit_code"] if summary["exit_code"] is not None else 4
+    if not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting") and (
+            summary["result"] in ("not_published", "verification_unavailable", "failed", "timed_out", "interrupted")):
+        # GitHub may have accepted the review after all, so look again rather than leave this head stuck.
+        job = read_job(prefix)
+        runs = unconfirmed_runs(job, summary["expected_head_sha"])
+        late = late_review(runs, list_github_reviews(host, owner, repo, number), job.get("tier")) if runs else None
+        if late:
+            code = 0
+            summary.update(status="finished", result="reviewed", failure_note=None, verified_review=late[1],
+                           review_url=late[1]["url"], codex_model=late[0].get("codex_model"),
+                           codex_effort=late[0].get("codex_effort"))
     if summary["status"] == "finished" and summary["result"] == "reviewed":
         # A review counts only for the head it examined, so check the live head every time it is reported.
         try:
@@ -2107,6 +2131,8 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
             elif pr["tier"] == "high-stakes" and summary["tier"] != "high-stakes":
                 summary.update(result="tier_raised", failure_note=TIER_RAISED_NOTE)
                 code = 4
+    if summary["status"] == "finished":
+        summary["exit_code"] = code  # what --wait exits with, not what the job knew when it ended
     emit(summary, render_codex_job(summary), as_json)
     return code if wait else 0
 
@@ -2140,22 +2166,39 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
             os.close(lock)
 
 
-def refuse_if_published_late(host, owner, repo, number, last, pr):
-    """Do not ask for a second review of a head whose last review may have reached GitHub after all."""
-    if last.get("expected_head_sha") != pr["head_sha"] or not last.get("codex_thread_id") or last.get("verified_review"):
+UNCONFIRMED_KEYS = ("review_marker", "expected_head_sha", "tier", "codex_model", "codex_effort")
+
+
+def unconfirmed_runs(job, head):
+    """JOB, and earlier runs it follows, that may have posted a review of HEAD without it being confirmed."""
+    runs = list(job.get("unconfirmed") or [])
+    if job.get("result") != "reviewed" and (job.get("reviewer_started") or job.get("codex_thread_id")):
+        runs.append({key: job.get(key) for key in UNCONFIRMED_KEYS})
+    return [run for run in runs if run.get("expected_head_sha") == head]
+
+
+def late_review(runs, reviews, tier):
+    """(run, review) for one of RUNS that did reach GitHub and is good enough for TIER, or None."""
+    for run in runs:
+        review = find_verified_review(run, reviews, states=("COMMENTED",))
+        if review and (tier != "high-stakes" or (run.get("tier") == tier and ran_as_required(
+                HIGH_STAKES_MODEL, (run.get("codex_model") or "").split(", "), [run.get("codex_effort")]))):
+            return run, review
+    return None
+
+
+def refuse_if_published_late(host, owner, repo, number, runs, pr):
+    """Do not ask for a second review of a head when an unconfirmed one reached GitHub after all."""
+    if not runs:
         return
     reviews = list_github_reviews(host, owner, repo, number)
     if reviews is None:
         raise OperationError("the last review of this head was never confirmed, and GitHub's review list cannot be "
                              "read to see whether it was posted; try again later")
-    late = find_verified_review(last, reviews, states=("COMMENTED",))
-    if not late:
-        return
-    if pr["tier"] == "high-stakes" and not ran_as_required(
-            HIGH_STAKES_MODEL, (last.get("codex_model") or "").split(", "), [last.get("codex_effort")]):
-        return  # posted, but by a lesser model, so this head still needs its review
-    raise OperationError("the last review of this head did reach GitHub: %s. No second review was started"
-                         % late["url"])
+    late = late_review(runs, reviews, pr["tier"])
+    if late:
+        raise OperationError("the last review of this head did reach GitHub: %s. No second review was started; "
+                             "--status now counts it" % late[1]["url"])
 
 
 def codex_headless_launch(host, owner, repo, number, url, folder, title_override, as_json, pr, pointer_path):
@@ -2183,8 +2226,8 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
             raise OperationError("the last review job was interrupted, but its Codex process (pid %s) is still "
                                  "running and could still publish; stop it or let it finish before starting "
                                  "another review" % existing["orphan_codex_pid"])
-    if existing:
-        refuse_if_published_late(host, owner, repo, number, read_job(pointer["job"]), pr)
+    earlier = unconfirmed_runs(read_job(pointer["job"]), pr["head_sha"]) if existing else []
+    refuse_if_published_late(host, owner, repo, number, earlier, pr)
     gh_token(host)  # fail now rather than in the background; the job reads it again
     title = clean_title(title_override) if title_override is not None else pr["title"]
     run_id = str(uuid.uuid4())
@@ -2209,6 +2252,7 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         "expected_head_sha": pr["head_sha"],
         "tier": pr["tier"],
         "review_marker": review_marker(run_id, pr["head_sha"]),
+        "unconfirmed": earlier,
         "requested_at": utc_now(),
         "result": "starting",
     }
@@ -2333,7 +2377,7 @@ def codex_run_review(job, prefix):
     try:
         proc = subprocess.Popen(argv, cwd=job["folder"], stdin=subprocess.PIPE, env=env,
                                 start_new_session=True)
-        job["codex_pid"] = proc.pid
+        job.update(codex_pid=proc.pid, reviewer_started=True)
         write_state(prefix + ".json", job, private_dir=False)
         proc.communicate(prompt.encode("utf-8"), timeout=timeout)
         outcome = "ok" if proc.returncode == 0 else "exit %d" % proc.returncode
@@ -2389,8 +2433,7 @@ def codex_run_review(job, prefix):
             pr["head_sha"], "the published review covers the old head only" if verified
             else "nothing counts as reviewed"))
         return EXIT_HEAD_MOVED
-    check_first = "Check the PR before posting anything: an unconfirmed review may still appear"
-    unsure = "" if verified else ". " + check_first
+    unsure = "" if verified else "; " + CHECK_FIRST
     if outcome == "timed_out":
         job.update(result="timed_out", failure_note="stopped at the %d-second limit%s" % (timeout, unsure))
         return 4
@@ -2399,8 +2442,9 @@ def codex_run_review(job, prefix):
         job.update(result="failed", failure_note=("%s: %s" % (outcome, detail) if detail else outcome) + unsure)
         return 4
     if pr is None or (reviews is None and not verified):
-        job.update(result="verification_unavailable", failure_note="publication unknown: GitHub could not be read "
-                   "after the review. " + check_first)
+        job.update(result="verification_unavailable", failure_note=(
+            "the review was published, but the live PR head could not be read to confirm it is current" if verified
+            else "publication unknown: GitHub could not be read after the review" + unsure))
         return 4
     if verified and model and not ran_as_required(model, models, efforts):
         job.update(result="wrong_model", failure_note="a high-stakes review must run on %s at %s effort, but Codex's "
@@ -2414,8 +2458,8 @@ def codex_run_review(job, prefix):
     if verified:
         job["result"] = "reviewed"
         return 0
-    job.update(result="not_published", failure_note="no published COMMENT review on %s carries this run's marker. %s"
-               % (expected, check_first))
+    job.update(result="not_published", failure_note="no published COMMENT review on %s carries this run's marker%s"
+               % (expected, unsure))
     return EXIT_NOT_PUBLISHED
 
 

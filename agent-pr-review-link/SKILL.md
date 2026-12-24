@@ -59,6 +59,8 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    process exit or transcript is not evidence. A stale head needs a delta or
    full re-review, per the tiers.
 5. Report a helper failure without implying the PR failed. Exit codes:
+   - 2: a usage error, including no review tier found in the PR description; pass
+     `--tier`.
    - 3: the app could not be opened, and the output still carries the link.
    - 5: Codex is not logged in with ChatGPT.
    - 6: the head moved.
@@ -68,7 +70,9 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      run, no Codex CLI that supports the high-stakes model, `wrong_model` (Codex's session record does not show the
      required model and effort), `tier_raised` (the PR became high-stakes after a
      lesser review), or `verification_unavailable` (GitHub could not be read, so
-     publication is unknown).
+     publication is unknown). Also a refused start: a lower-tier review of this
+     head is still running, or the last review did reach GitHub, in which case
+     `--status` now counts it.
 
    If a finished review could not be confirmed on GitHub, the status names the
    file with the reviewer's saved final message. Check the PR first, because the

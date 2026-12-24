@@ -194,7 +194,7 @@ exists, request the review through the reviewing lineage's own CLI:
   is higher. Verify it with `agent-pr-review-link codex --status --json
   <full-pr-url>`: only a `finished` job with result `reviewed` counts. A job
   that reports `head_moved`, `stale_head`, `verification_unavailable`,
-  `not_published`, `wrong_model`, `tier_raised`, `failed` or `interrupted` is not a review of the current head. `--interactive` is the opt-out. It opens the Codex app with the request
+  `not_published`, `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a review of the current head. `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,
   unsent request is not a review.
 
