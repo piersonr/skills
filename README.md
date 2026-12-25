@@ -64,11 +64,11 @@ You can also ask naturally: “Get a cross-lineage POV on this diff” or “Wha
 Anthropic challenge about this approach?”
 
 Without a specified model, the skill defaults to the latest Opus when called from
-Codex / an OpenAI agent and the latest Sol when called from Claude / an Anthropic
-agent. It uses OpenRouter's `~anthropic/claude-opus-latest` and
-`~openai/gpt-sol-latest` aliases to follow new releases, and supports xAI as a third
-lineage. You can also name a model class directly — `opus`, `sonnet`, `terra`,
-`sol`, or `grok` — and the helper resolves the nickname to a current slug and its
+Codex / an OpenAI agent and Astra 6.3 when called from Claude / an Anthropic
+agent. Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest`
+alias; Astra is pinned to `openai/gpt-6.3-astra`. xAI is supported as a third
+lineage. You can also name a model class directly — `opus`, `sonnet`, `fable`,
+`astra`, `sol`, `terra`, or `grok` — and the helper resolves the nickname to a current slug and its
 lineage:
 
 ```text
