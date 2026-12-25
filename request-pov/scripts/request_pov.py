@@ -27,7 +27,7 @@ from typing import Any, Callable
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODELS = {
     "anthropic": "~anthropic/claude-opus-latest",
-    "openai": "~openai/gpt-sol-latest",
+    "openai": "openai/gpt-6.3-astra",
     "xai": "x-ai/grok-4.6",
 }
 # Maintained nickname -> exact slug. Each entry carries its lineage so a bare
@@ -37,6 +37,7 @@ DEFAULT_MODELS = {
 # Versioned entries can go stale -- review them when a generation ships. The
 # floating *-latest aliases instead follow the newest release in their family.
 MODEL_CLASSES = {
+    "astra": {"slug": "openai/gpt-6.3-astra", "lineage": "openai"},
     "fable": {"slug": "~anthropic/claude-fable-latest", "lineage": "anthropic"},
     "grok": {"slug": "x-ai/grok-4.6", "lineage": "xai"},
     "opus": {"slug": "~anthropic/claude-opus-latest", "lineage": "anthropic"},
@@ -720,7 +721,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_group.add_argument(
         "--model-class",
         choices=sorted(MODEL_CLASSES),
-        help="Maintained model-class nickname (for example: sol, opus, terra)",
+        help="Maintained model-class nickname (for example: astra, sol, opus)",
     )
     prompt_group = parser.add_mutually_exclusive_group(required=True)
     prompt_group.add_argument("--prompt", help="Question to send")
