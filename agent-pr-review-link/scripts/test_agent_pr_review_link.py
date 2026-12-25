@@ -1942,6 +1942,20 @@ class CodexHeadlessTests(unittest.TestCase):
         self.write("pr-body", "Tier: high-stakes\n")
         self.assertEqual(self.wait(4)["result"], "tier_raised")
 
+    def test_a_proven_late_review_is_preferred(self):
+        loader = importlib.machinery.SourceFileLoader("aprl_late", HELPER)
+        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("aprl_late", loader))
+        loader.exec_module(helper)
+        runs = [{"review_marker": marker, "expected_head_sha": self.head, "tier": "high-stakes",
+                 "codex_model": model, "codex_effort": "high"}
+                for marker, model in (("first", None), ("second", "gpt-6.3-astra"))]
+        reviews = [{"body": run["review_marker"], "commit_id": self.head, "state": "COMMENTED", "submitted_at": "x"}
+                   for run in runs]
+        for tier in ("substantial", "high-stakes"):
+            self.assertEqual(helper.late_review(runs, reviews, tier)[0]["review_marker"], "second")
+        self.assertEqual(helper.late_review(runs[:1], reviews, "substantial")[0]["review_marker"], "first")
+        self.assertIsNone(helper.late_review(runs[:1], reviews, "high-stakes"))
+
     def test_an_unproven_high_stakes_review_says_how_to_go_on(self):
         self.configure({"publish": True, "session": False})
         self.start("--tier", "high-stakes")

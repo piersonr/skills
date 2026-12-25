@@ -2211,7 +2211,7 @@ def proven_high_stakes(run):
 
 def late_review(runs, reviews, tier):
     """(run, review) for one of RUNS that did reach GitHub and is good enough for TIER, or None."""
-    for run in runs:
+    for run in sorted(runs, key=proven_high_stakes, reverse=True):  # the strongest evidence first
         review = find_verified_review(run, reviews, states=("COMMENTED",))
         if review and (tier != "high-stakes" or proven_high_stakes(run)):
             return run, review
