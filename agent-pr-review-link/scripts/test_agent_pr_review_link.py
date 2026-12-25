@@ -1362,7 +1362,9 @@ prompt = sys.stdin.read()
 (root / "prompt.txt").write_text(prompt)
 (root / "codex.pid.tmp").write_text(str(os.getpid()))
 os.replace(root / "codex.pid.tmp", root / "codex.pid")
-print(json.dumps({{"type": "thread.started", "thread_id": "thread-0042"}}), flush=True)
+runs = sum(json.loads(line)["args"][:1] == ["exec"] for line in open(root / "codex.log"))
+thread = "thread-%04d" % (41 + runs)  # every run has its own identity
+print(json.dumps({{"type": "thread.started", "thread_id": thread}}), flush=True)
 if cfg.get("session", True):
     config = dict(a.split("=", 1) for i, a in enumerate(args) if i and args[i - 1] == "-c")
     turn = dict(model=cfg.get("model") or json.loads(config.get("model", '"gpt-default"')),
@@ -1371,11 +1373,12 @@ if cfg.get("session", True):
     sessions.mkdir(parents=True, exist_ok=True)
     # Text the reviewer read comes first, and must not be taken for the model that ran.
     read = dict(type="response_item", payload=dict(model="gpt-6.3-astra", effort="high"))
-    (sessions / "rollout-thread-0042.jsonl").write_text(
+    (sessions / ("rollout-%s.jsonl" % thread)).write_text(
         "\n".join(json.dumps(record) for record in (
             read, dict(type="turn_context", payload=turn),
             dict(type="token_usage_record", payload=dict(model=cfg.get("billed") or turn["model"])))) + "\n")
-time.sleep(cfg.get("sleep", 0))
+if not cfg.get("post_then_sleep"):
+    time.sleep(cfg.get("sleep", 0))
 if cfg.get("new_body"):
     (root / "pr-body").write_text(cfg["new_body"])
 if cfg.get("lose_pr"):
@@ -1388,8 +1391,10 @@ if cfg.get("publish"):
     earlier = json.loads((root / "reviews.json").read_text())
     (root / "reviews.json").write_text(json.dumps(earlier + [{{
         "body": "Summary.\n" + marker, "commit_id": cfg.get("publish_head", head), "state": cfg.get("publish_state", "COMMENTED"),
-        "submitted_at": "2026-10-26T00:00:00Z", "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-1",
-        "user": {{"login": "reviewer"}}, "id": 1}}]))
+        "submitted_at": "2026-10-26T00:00:00Z", "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-%d" % (len(earlier) + 1),
+        "user": {{"login": "reviewer"}}, "id": len(earlier) + 1}}]))
+if cfg.get("post_then_sleep"):
+    time.sleep(cfg["post_then_sleep"])
 with open(args[args.index("-o") + 1], "w") as f:
     f.write(cfg.get("message", "Published review."))
 sys.exit(cfg.get("exit", 0))
@@ -1702,6 +1707,9 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier: routine, not escalated to high-stakes", "routine"),
                 ("## Review tier\n\n- [ ] Routine\n- [ ] Substantial\n- [x] High-stakes", "high-stakes"),
                 ("- [ ] Tier: routine", None),
+                ("Tier: substantial (no auth changes) \u2192 high-stakes for payments", None),
+                ("Tier: substantial, not routine: high-stakes", None),
+                ("Tier: substantial, no longer just that but high-stakes", None),
                 ("Tier: routine\n\nTier: high-stakes", "high-stakes"),
                 (template + " substantial. No high-stakes boundary.\r\n", "substantial"),
                 ("Tier: routine, not high-stakes", "routine"),
@@ -1875,7 +1883,7 @@ class CodexHeadlessTests(unittest.TestCase):
         with open(record) as f:
             job = json.load(f)
         # As a job killed after Codex posted leaves it: started, with no thread id and no result.
-        for key in ("verified_review", "codex_thread_id"):
+        for key in ("verified_review", "codex_thread_id", "codex_model", "codex_effort"):
             job.pop(key)
         job["result"] = "interrupted"
         with open(record, "w") as f:
@@ -1886,7 +1894,42 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(self.wait(7)["result"], "not_published")
         self.write("reviews.json", posted)  # now the first one appears
         self.assertIn(b"did reach GitHub", self.run_codex().stderr)
-        self.assertEqual(self.wait(0)["result"], "reviewed")
+        done = self.wait(0)
+        # Everything shown belongs to the run that posted it, not to the later one.
+        self.assertEqual((done["result"], done["run_id"], done["codex_thread_id"]),
+                         ("reviewed", job["run_id"], "thread-0042"))
+        self.assertEqual(done["log"], record[:-len(".json")] + ".log")
+        with open(self.run_status()["record"]) as f:
+            latest = json.load(f)
+        latest["result"] = "failed_to_start"
+        with open(self.run_status()["record"], "w") as f:
+            json.dump(latest, f)
+        self.assertEqual(self.run_status()["result"], "reviewed")
+
+    def test_a_killed_high_stakes_run_that_posted_still_counts(self):
+        self.configure({"publish": True, "post_then_sleep": 30})
+        started = self.start("--tier", "high-stakes")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            with open(os.path.join(self.root, "reviews.json")) as f:
+                if "pullrequestreview" in f.read():
+                    break
+            time.sleep(0.1)
+        os.kill(started["pid"], signal.SIGKILL)
+        os.kill(self.read_pid("codex.pid"), signal.SIGKILL)
+        time.sleep(0.5)
+        r = self.run_codex("--tier", "high-stakes")
+        self.assertIn(b"did reach GitHub", r.stderr)
+        done = self.wait(0)
+        self.assertEqual((done["result"], done["codex_model"]), ("reviewed", "gpt-6.3-astra"))
+        self.assertEqual(len(self.codex_calls("exec")), 1)
+
+    def test_an_unproven_high_stakes_review_says_how_to_go_on(self):
+        self.configure({"publish": True, "session": False})
+        self.start("--tier", "high-stakes")
+        self.wait(4)
+        r = self.run_codex()  # the description says substantial
+        self.assertIn(b"pass --tier high-stakes if", r.stderr)
 
     def test_a_lost_answer_does_not_discard_a_published_review(self):
         self.write("reviews-failures", "2")

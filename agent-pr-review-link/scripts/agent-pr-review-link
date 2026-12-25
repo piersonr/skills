@@ -207,7 +207,8 @@ TIERS = ("routine", "substantial", "high-stakes")
 TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|=\u2013\u2014-]| is | remains ) ?(.*))?$", re.I)
 TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
 HIGH_STAKES_RE = re.compile(r"\bhigh[- ]?stakes\b", re.I)
-NOT_HIGH_STAKES_RE = re.compile(r"\b(?:not|no|non|never|without|below)\b[^.;,]{0,40}\bhigh[- ]?stakes\b", re.I)
+NOT_HIGH_STAKES_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
+                                r"[ -]high[- ]?stakes\b", re.I)
 HIGH_STAKES_MODEL = "gpt-6.3-astra"
 HIGH_STAKES_EFFORT = "high"
 HIGH_STAKES_MIN_CODEX = (0, 180, 0)
@@ -2100,16 +2101,19 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
         summary = codex_job_summary(prefix)
     code = summary["exit_code"] if summary["exit_code"] is not None else 4
     if not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting") and (
-            summary["result"] in ("not_published", "verification_unavailable", "failed", "timed_out", "interrupted")):
+            summary["result"] not in ("reviewed", "head_moved")):
         # GitHub may have accepted the review after all, so look again rather than leave this head stuck.
         job = read_job(prefix)
-        runs = unconfirmed_runs(job, summary["expected_head_sha"])
+        runs = unconfirmed_runs(job, summary["expected_head_sha"], prefix)
         late = late_review(runs, list_github_reviews(host, owner, repo, number), job.get("tier")) if runs else None
         if late:
             code = 0
             summary.update(status="finished", result="reviewed", failure_note=None, verified_review=late[1],
-                           review_url=late[1]["url"], codex_model=late[0].get("codex_model"),
-                           codex_effort=late[0].get("codex_effort"))
+                           review_url=late[1]["url"])
+            # An earlier run may have posted it, so describe the run whose review this is.
+            summary.update({key: late[0].get(key) for key in (
+                "run_id", "tier", "requested_model", "codex_thread_id", "codex_model", "codex_effort",
+                "saved_message", "log")})
     if summary["status"] == "finished" and summary["result"] == "reviewed":
         # A review counts only for the head it examined, so check the live head every time it is reported.
         try:
@@ -2166,14 +2170,32 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
             os.close(lock)
 
 
-UNCONFIRMED_KEYS = ("review_marker", "expected_head_sha", "tier", "codex_model", "codex_effort")
+UNCONFIRMED_KEYS = ("run_id", "review_marker", "expected_head_sha", "tier", "requested_model", "codex_thread_id",
+                    "codex_model", "codex_effort", "saved_message")
 
 
-def unconfirmed_runs(job, head):
-    """JOB, and earlier runs it follows, that may have posted a review of HEAD without it being confirmed."""
+def logged_thread_id(log):
+    """The Codex thread a job's log names: all that is left when the job was killed before recording it."""
+    for line in (read_text(log) or "").splitlines():
+        if '"thread.started"' in line:
+            try:
+                return codex_thread_id([json.loads(line)])
+            except ValueError:
+                continue
+    return None
+
+
+def unconfirmed_runs(job, head, prefix):
+    """The job at PREFIX, and earlier runs it follows, that may have posted an unconfirmed review of HEAD."""
     runs = list(job.get("unconfirmed") or [])
     if job.get("result") != "reviewed" and (job.get("reviewer_started") or job.get("codex_thread_id")):
-        runs.append({key: job.get(key) for key in UNCONFIRMED_KEYS})
+        run = {key: job.get(key) for key in UNCONFIRMED_KEYS}
+        run["log"] = prefix + ".log"
+        run["codex_thread_id"] = run["codex_thread_id"] or logged_thread_id(run["log"])
+        if not run["codex_model"]:
+            models, efforts = codex_session_evidence(run["codex_thread_id"])
+            run.update(codex_model=", ".join(models) or None, codex_effort=", ".join(efforts) or None)
+        runs.append(run)
     return [run for run in runs if run.get("expected_head_sha") == head]
 
 
@@ -2187,7 +2209,7 @@ def late_review(runs, reviews, tier):
     return None
 
 
-def refuse_if_published_late(host, owner, repo, number, runs, pr):
+def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier):
     """Do not ask for a second review of a head when an unconfirmed one reached GitHub after all."""
     if not runs:
         return
@@ -2197,8 +2219,10 @@ def refuse_if_published_late(host, owner, repo, number, runs, pr):
                              "read to see whether it was posted; try again later")
     late = late_review(runs, reviews, pr["tier"])
     if late:
-        raise OperationError("the last review of this head did reach GitHub: %s. No second review was started; "
-                             "--status now counts it" % late[1]["url"])
+        raise OperationError("the last review of this head did reach GitHub: %s. No second review was started; %s"
+                             % (late[1]["url"], "--status now counts it" if late_review(runs, reviews, last_tier) else
+                                "it was requested as high-stakes but its model is unproven, so pass --tier "
+                                "high-stakes if this PR still needs that review"))
 
 
 def codex_headless_launch(host, owner, repo, number, url, folder, title_override, as_json, pr, pointer_path):
@@ -2226,8 +2250,8 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
             raise OperationError("the last review job was interrupted, but its Codex process (pid %s) is still "
                                  "running and could still publish; stop it or let it finish before starting "
                                  "another review" % existing["orphan_codex_pid"])
-    earlier = unconfirmed_runs(read_job(pointer["job"]), pr["head_sha"]) if existing else []
-    refuse_if_published_late(host, owner, repo, number, earlier, pr)
+    earlier = unconfirmed_runs(read_job(pointer["job"]), pr["head_sha"], pointer["job"]) if existing else []
+    refuse_if_published_late(host, owner, repo, number, earlier, pr, existing["tier"] if existing else None)
     gh_token(host)  # fail now rather than in the background; the job reads it again
     title = clean_title(title_override) if title_override is not None else pr["title"]
     run_id = str(uuid.uuid4())
