@@ -52,7 +52,8 @@ and supported recovery without inventing routine approval boundaries.
 
 Normal evidence records reviewer identity and declared lineage, base/head, completed
 review and findings/dispositions, deferred risks, and required CI on the candidate.
-Published reviews must be posted by the reviewer and linked to the reviewed head.
+Published reviews must be posted by the reviewer, or by the launcher that ran it (see
+"Publication stays with the reviewer"), and linked to the reviewed head.
 Use existing helper records rather than duplicate state ledgers. Comparative reviewer
 statistics, including accepted-unique counts, are optional for explicitly requested
 experiments; they are not publication or merge gates.
@@ -167,9 +168,19 @@ published review only when it is attached to the expected head commit.
 
 ## Publication stays with the reviewer
 
-A cross-lineage review is published by the reviewing agent, in its own session, so
-that attribution is the reviewer's. Never have the authoring session post another
-lineage's findings as a review.
+A cross-lineage review is published as the reviewer's own words, by one of two routes:
+
+- **The reviewing agent**, in its own session.
+- **The launcher that ran the reviewer** (`agent-pr-review-link`), when the reviewer
+  has no way to post. The launcher is a fixed program, not an agent. It posts the
+  reviewer's text without choosing, dropping or rewording findings; it only arranges
+  them, disarms @mentions and HTML comments, and cuts text too long for GitHub. It
+  labels the review with the reviewer's lineage, model, effort and reviewed head, says
+  that it did the posting, and posts only while that head is live.
+
+Never have the authoring session post another lineage's findings as a review, edit
+them, or post a review the launcher saved but did not publish. Starting the launcher
+from the authoring session is fine: that session never handles the findings.
 
 Request a post-PR cross-lineage review for every substantial or high-stakes PR,
 and for a routine PR only when the user explicitly asks. The tier requirement is
@@ -186,15 +197,16 @@ exists, request the review through the reviewing lineage's own CLI:
   `--follow-up` requests an exact-head re-review after fixes.
 - **Claude-authored PR → Codex review:** `agent-pr-review-link codex <full-pr-url>`,
   run from the PR's checkout, starts a headless Codex review in the background
-  on the user's ChatGPT login, never an API key. Its filesystem is read-only, it
-  reviews the exact head resolved at launch, and it publishes its own review in
-  its own session. Its GitHub token can write, so only its instructions keep it
-  to that one review. High-stakes PRs are reviewed by GPT-6.3 Astra at high
-  effort; the job takes the tier from the PR description or `--tier`, whichever
-  is higher. Verify it with `agent-pr-review-link codex --status --json
+  on the user's ChatGPT login, never an API key. Codex reviews the exact head
+  resolved at launch, with a read-only filesystem, no network and no GitHub
+  token; the launcher posts the review. The tier, from the PR description or
+  `--tier`, whichever is higher, sets the model: GPT-6.1 Terra at medium effort
+  for routine, GPT-6.2 Sol at high effort for substantial (GPT-6.1 Sol on an
+  older Codex CLI), and GPT-6.3 Astra at high effort for high-stakes. Verify it with `agent-pr-review-link codex --status --json
   <full-pr-url>`: only a `finished` job with result `reviewed` counts. A job
   that reports `head_moved`, `stale_head`, `verification_unavailable`,
-  `not_published`, `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a review of the current head. `--interactive` is the opt-out. It opens the Codex app with the request
+  `not_published`, `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a review of the current head.
+  `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,
   unsent request is not a review.
 

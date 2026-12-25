@@ -1306,9 +1306,9 @@ class PRBackgroundTests(unittest.TestCase):
 
 
 HEADLESS_GH_STUB = r'''#!{python}
-"""A `gh` stand-in for headless reviews: the PR head and reviews come from files, and nothing
-is ever written to GitHub."""
-import json, os, pathlib, sys
+"""A `gh` stand-in for headless reviews: the PR head and reviews come from files, and a posted
+review is added to them. gh.post lists what happens to each post in turn; the default is ok."""
+import json, os, pathlib, sys, time
 root = pathlib.Path({root!r})
 args = sys.argv[1:]
 with open(root / "gh.log", "a") as f:
@@ -1320,7 +1320,8 @@ elif args[:2] == ["pr", "view"]:
     if (root / "head-after-first").exists() and not (root / "head-moved").exists():
         (root / "head").write_text((root / "head-after-first").read_text())  # moves after this answer
         (root / "head-moved").write_text("")
-    print(json.dumps({{"title": "Fixture change", "headRefOid": head,
+    print(json.dumps({{"title": "Fixture change", "headRefOid": head, "baseRefOid": {base!r}, "baseRefName": "main",
+                      "comments": [{{"body": "an earlier remark"}}],
                       "body": (root / "pr-body").read_text() if (root / "pr-body").exists() else "",
                       "state": (root / "pr-state").read_text().strip() if (root / "pr-state").exists() else "OPEN",
                       "url": args[2]}}))
@@ -1328,6 +1329,31 @@ elif args[:2] == ["auth", "token"]:
     if (root / "no-gh-auth").exists():
         sys.exit(1)
     print("gho_FAKE_TOKEN_VALUE")
+elif args[:1] == ["api"] and "GET" in args and args[-3].endswith("/comments"):
+    sys.exit(1) if (root / "no-inline-comments").exists() else print("[[]]")
+elif args == ["api", "--method", "POST", "repos/acme/widgets/pulls/7/reviews", "--input", "-"]:
+    payload = json.load(sys.stdin)
+    with open(root / "posts.log", "a") as f:
+        f.write(json.dumps(payload) + "\n")
+    plan = (root / "gh.post").read_text().split() if (root / "gh.post").exists() else []
+    step = plan.pop(0) if plan else "ok"
+    (root / "gh.post").write_text(" ".join(plan))
+    if step.isdigit():
+        print('{{"message": "refused"}}')
+        sys.exit("gh: refused (HTTP %s)" % step)
+    if step == "drop":
+        sys.exit("error connecting to api.github.com")
+    earlier = json.loads((root / "reviews.json").read_text())
+    review = {{"body": payload["body"], "commit_id": payload["commit_id"], "state": "COMMENTED",
+              "submitted_at": "2026-10-26T00:00:00Z", "user": {{"login": "reviewer"}}, "id": len(earlier) + 1,
+              "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-%d" % (len(earlier) + 1)}}
+    if step != "vanish":
+        (root / "reviews.json").write_text(json.dumps(earlier + [review]))
+    if step == "hang":  # accepted, but the answer never comes
+        time.sleep(30)
+    if step in ("lost", "vanish"):
+        sys.exit("unexpected EOF")
+    print(json.dumps(review))
 elif args[:1] == ["api"] and "GET" in args and args[-3].endswith("/reviews"):
     failures = root / "reviews-failures"
     left = int(failures.read_text()) if failures.exists() else 0
@@ -1336,7 +1362,7 @@ elif args[:1] == ["api"] and "GET" in args and args[-3].endswith("/reviews"):
         sys.exit(1)
     print(json.dumps([json.loads((root / "reviews.json").read_text())]))
 else:
-    sys.exit(9)  # never a GitHub write
+    sys.exit(9)  # never any other GitHub write
 '''
 
 HEADLESS_CODEX_STUB = r'''#!{python}
@@ -1348,7 +1374,7 @@ cfg = json.loads((root / "codex.cfg").read_text())
 args = sys.argv[1:]
 leaked = sorted(k for k in os.environ if re.search("API_KEY|OPENAI|OPENROUTER|ANTHROPIC|^CLAUDE|^CURSOR|^AI_AGENT$|^CODEX_THREAD_ID$", k))
 with open(root / "codex.log", "a") as f:
-    f.write(json.dumps({{"args": args, "env": leaked, "gh_token": os.environ.get("GH_TOKEN") == "gho_FAKE_TOKEN_VALUE"}}) + "\n")
+    f.write(json.dumps({{"args": args, "env": leaked, "gh_env": sorted(k for k in os.environ if k.startswith("GH_") and "TOKEN" in k)}}) + "\n")
 if args[:2] == ["login", "status"]:
     print(cfg.get("login", "Logged in using ChatGPT"))
     sys.exit(cfg.get("login_exit", 0))
@@ -1377,52 +1403,81 @@ if cfg.get("session", True):
         "\n".join(json.dumps(record) for record in (
             read, dict(type="turn_context", payload=turn),
             dict(type="token_usage_record", payload=dict(model=cfg.get("billed") or turn["model"])))) + "\n")
-if not cfg.get("post_then_sleep"):
-    time.sleep(cfg.get("sleep", 0))
+context = pathlib.Path(re.search(r"saved as JSON in (.*?)\.(?: Not available|\n)", prompt).group(1))
+(root / "context.json").write_text(json.dumps({{p.name: json.loads(p.read_text()) for p in context.iterdir()}}))
+time.sleep(cfg.get("sleep", 0))
 if cfg.get("new_body"):
     (root / "pr-body").write_text(cfg["new_body"])
 if cfg.get("lose_pr"):
     (root / "pr-failures").write_text("99")
 head = re.search(r"Review exactly head commit `([0-9a-f]+)`", prompt).group(1)
-marker = re.search(r"^<!-- agent-pr-review: .* -->$", prompt, re.M).group(0)
 if cfg.get("move_head"):
     (root / "head").write_text(cfg["move_head"])
-if cfg.get("publish"):
-    earlier = json.loads((root / "reviews.json").read_text())
-    (root / "reviews.json").write_text(json.dumps(earlier + [{{
-        "body": "Summary.\n" + marker, "commit_id": cfg.get("publish_head", head), "state": cfg.get("publish_state", "COMMENTED"),
-        "submitted_at": "2026-10-26T00:00:00Z", "html_url": "https://github.com/acme/widgets/pull/7#pullrequestreview-%d" % (len(earlier) + 1),
-        "user": {{"login": "reviewer"}}, "id": len(earlier) + 1}}]))
-if cfg.get("post_then_sleep"):
-    time.sleep(cfg["post_then_sleep"])
+review = dict(reviewed_head=cfg.get("reviewed_head", head), summary=cfg.get("summary", "Looks sound."),
+              findings=[dict(dict(severity="P2", title="A title", body="A body.", path=None, line=None, side="RIGHT"), **f)
+                        for f in cfg.get("findings", [])])
 with open(args[args.index("-o") + 1], "w") as f:
-    f.write(cfg.get("message", "Published review."))
+    f.write(cfg.get("raw", json.dumps(review)))
 sys.exit(cfg.get("exit", 0))
 '''
 
 
 class CodexHeadlessTests(unittest.TestCase):
-    """The default codex mode: a background `codex exec` job that publishes its own review."""
+    """The default codex mode: a background `codex exec` job whose review the helper posts."""
 
     URL = "https://github.com/acme/widgets/pull/7"
+
+    @classmethod
+    def setUpClass(cls):
+        """One checkout for every test; a review only reads it."""
+        cls.shared = tempfile.mkdtemp(prefix="aprl-checkout-")
+        cls.checkout = os.path.join(cls.shared, "checkout")
+        os.mkdir(cls.checkout)
+        cls.git("init", "-q", "-b", "main")
+        lines = ["line %d" % n for n in range(1, 41)]
+        cls.base = cls.commit({"a.php": lines, "old name.php": lines, "gone.php": ["-- dropped", "two"]})
+        changed = lines[:9] + ["++ added", "line 10 changed"] + lines[10:]
+        cls.head = cls.commit({"a.php": changed, "old name.php": None, "new name.php": changed, "gone.php": None,
+                               "sub/new.php": ["one"]})
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.shared, ignore_errors=True)
+
+    @classmethod
+    def git(cls, *args, folder=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c",
+                               "commit.gpgsign=false"] + list(args), cwd=folder or cls.checkout, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+
+    @classmethod
+    def commit(cls, files):
+        for name, lines in files.items():
+            path = os.path.join(cls.checkout, name)
+            if lines is None:
+                os.remove(path)
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("\n".join(lines) + "\n")
+        cls.git("add", "-A")
+        cls.git("commit", "-q", "-m", "change")
+        return cls.git("rev-parse", "HEAD")
 
     def setUp(self):
         self.env = Env()
         self.root = self.env.dir
-        self.head = "a" * 40
         self.write("head", self.head)
         self.write("reviews.json", "[]")
         self.write("pr-body", "- Tier: substantial\n")
         self.jobs = os.path.join(self.root, "jobs")
         self.state = os.path.join(self.root, "state")
-        self.checkout = os.path.join(self.root, "checkout")
-        os.mkdir(self.checkout)
         for name, template in (("gh", HEADLESS_GH_STUB), ("codex-stub", HEADLESS_CODEX_STUB)):
             path = os.path.join(self.env.bin, name)
             with open(path, "w") as f:
-                f.write(template.format(python=sys.executable, root=self.root))
+                f.write(template.format(python=sys.executable, root=self.root, base=self.base))
             os.chmod(path, 0o755)
-        self.configure({"publish": True})
+        self.configure({})
         self.started = []
 
     def tearDown(self):
@@ -1460,8 +1515,8 @@ class CodexHeadlessTests(unittest.TestCase):
             argv += ["--folder", self.checkout]
         return self.env.run(*(argv + [self.URL]), extra_env=env)
 
-    def start(self, *args, extra=None):
-        r = self.run_codex("--json", *args, extra=extra)
+    def start(self, *args, extra=None, folder=True):
+        r = self.run_codex("--json", *args, extra=extra, folder=folder)
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         out = json.loads(r.stdout.decode())
         if out.get("pid"):
@@ -1488,14 +1543,43 @@ class CodexHeadlessTests(unittest.TestCase):
             return []
         return [c for c in calls if kind is None or c["args"][:1] == [kind]]
 
+    def posts(self):
+        try:
+            with open(os.path.join(self.root, "posts.log")) as f:
+                return [json.loads(line) for line in f]
+        except OSError:
+            return []
+
+    def load_helper(self):
+        loader = importlib.machinery.SourceFileLoader("aprl_helper", HELPER)
+        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("aprl_helper", loader))
+        loader.exec_module(helper)
+        return helper
+
+    def wait_for_codex(self):
+        deadline = time.time() + 15
+        while self.read_pid("codex.pid") is None and time.time() < deadline:
+            time.sleep(0.05)
+        return self.read_pid("codex.pid")
+
+    def edit_record(self, path, drop=(), **values):
+        with open(path) as f:
+            record = json.load(f)
+        for key in drop:
+            record.pop(key, None)
+        record.update(values)
+        with open(path, "w") as f:
+            json.dump(record, f)
+        return record
+
     def log_lines(self, summary):
         with open(summary["log"]) as f:
             return [line for line in f.read().splitlines() if line.strip()]
 
-    def test_default_runs_headless_read_only_and_publishes(self):
+    def test_default_runs_headless_read_only_and_posts(self):
         started = self.start(extra={"OPENAI_API_KEY": "sk-should-not-pass", "OPENROUTER_API_KEY": "or-x",
                                     "CODEX_API_KEY": "c-x", "ANTHROPIC_API_KEY": "a-x", "CLAUDECODE": "1",
-                                    "CODEX_THREAD_ID": "caller", "AI_AGENT": "claude-code"})
+                                    "CODEX_THREAD_ID": "caller", "AI_AGENT": "claude-code", "GH_TOKEN": "gho_FAKE_X"})
         # The start returns at once with what a calling agent needs to follow the job.
         self.assertIn(started["status"], ("running", "finished"))
         # <label>-<timestamp>-<run id>: two owners' widgets#7 never share a job
@@ -1516,35 +1600,43 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual([c["env"] for c in calls], [[]] * len(calls))
         (call,) = self.codex_calls("exec")
-        self.assertTrue(call["gh_token"])  # the shell publishes with gh, which cannot reach the keychain
+        self.assertEqual([c["gh_env"] for c in calls], [[]] * len(calls))  # nor any GitHub token
         args = call["args"]
         self.assertEqual(args[args.index("-C") + 1], self.checkout)
         self.assertIn("--ignore-user-config", args)
         self.assertIn("--ignore-rules", args)
         configs = [args[i + 1] for i, a in enumerate(args) if a == "-c"]
-        self.assertIn('default_permissions="aprl_pr_review"', configs)
-        self.assertIn('permissions.aprl_pr_review.extends=":read-only"', configs)
-        self.assertIn('permissions.aprl_pr_review.network={enabled=true, mode="full", '
-                      'domains={"github.com"="allow", "api.github.com"="allow"}}', configs)
-        self.assertIn("features.network_proxy={enabled=true}", configs)
+        self.assertEqual(args[args.index("-s") + 1], "read-only")  # which turns the network off as well
+        self.assertIn('model="gpt-6.2-sol"', configs)
         self.assertIn('forced_login_method="chatgpt"', configs)
         self.assertIn('approval_policy="never"', configs)
         self.assertIn('web_search="disabled"', configs)
+        self.assertFalse([c for c in configs if "network" in c or "permissions" in c or "hooks" in c])
         for writable in ("workspace-write", "danger-full-access", "--dangerously-bypass-approvals-and-sandbox",
-                         "--add-dir", "-s", "--sandbox", "--full-auto"):
+                         "--add-dir", "--full-auto"):
             self.assertNotIn(writable, args)
         disabled = [args[i + 1] for i, a in enumerate(args) if a == "--disable"]
-        self.assertEqual(disabled, ["apps", "computer_use", "multi_agent"])  # hooks stay on for the publisher
+        self.assertEqual(disabled, ["apps", "computer_use", "multi_agent", "hooks"])
         with open(os.path.join(self.root, "prompt.txt")) as f:
             prompt = f.read()
-        self.assertIn("Review exactly head commit `%s`" % self.head, prompt)
-        self.assertIn("<!-- agent-pr-review: run=%s head=%s -->" % (done["run_id"], self.head), prompt)
-        self.assertIn("event COMMENT", prompt)
-        self.assertIn("Never APPROVE or REQUEST_CHANGES", prompt)
-        self.assertIn("this repository's instructions", prompt)
-        self.assertIn("Do not modify code, commit, push, merge", prompt)
-        self.assertNotIn("Publish only COMMENT or REQUEST_CHANGES", prompt)
-        # The token is handed over, never printed.
+        self.assertIn("Review exactly head commit `%s` against base commit `%s`" % (self.head, self.base), prompt)
+        self.assertIn("Do not try to publish anything", prompt)
+        self.assertIn("applicable AGENTS.md guidance", prompt)
+        self.assertNotIn(done["run_id"], prompt)  # it cannot claim to be the posted review
+        # What it would have asked GitHub for is handed over, and removed afterwards.
+        with open(os.path.join(self.root, "context.json")) as f:
+            context = json.load(f)
+        self.assertEqual(context["comments.json"]["comments"], [{"body": "an earlier remark"}])
+        self.assertEqual(context["pull-request.json"]["title"], "Fixture change")
+        self.assertEqual(context["output-schema.json"]["required"], ["reviewed_head", "summary", "findings"])
+        self.assertFalse(os.path.exists(done["log"][:-4] + ".context"))
+        (post,) = self.posts()
+        self.assertEqual((post["event"], post["commit_id"], post["comments"]), ("COMMENT", self.head, []))
+        self.assertIn("AI review by Codex** (OpenAI; `gpt-6.2-sol`, high effort)", post["body"])
+        self.assertIn("Looks sound.", post["body"])
+        self.assertIn("Findings:** none", post["body"])
+        self.assertTrue(post["body"].endswith("<!-- agent-pr-review: run=%s head=%s -->" % (done["run_id"], self.head)))
+        # The token is never printed.
         for name in ("prompt.txt", "gh.log"):
             with open(os.path.join(self.root, name)) as f:
                 self.assertNotIn("gho_FAKE", f.read())
@@ -1575,13 +1667,14 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(self.codex_calls(), [])
 
     def test_head_moved_during_the_review_is_refused(self):
-        self.configure({"publish": True, "move_head": "b" * 40})
+        self.configure({"move_head": "b" * 40})
         self.start()
         done = self.wait(6)
         self.assertEqual((done["result"], done["exit_code"]), ("head_moved", 6))
         self.assertEqual(done["live_head_sha"], "b" * 40)
         self.assertEqual(done["expected_head_sha"], self.head)
-        self.assertIn("old head only", done["failure_note"])
+        self.assertIn("was not posted", done["failure_note"])
+        self.assertEqual(self.posts(), [])
         self.assertEqual(self.log_lines(done)[-1], "exit=6")
 
     def test_status_checks_the_live_head_every_time(self):
@@ -1642,18 +1735,107 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(self.codex_calls("exec"), [])
         self.assertFalse(os.path.exists(self.jobs))
 
-    def test_unpublished_or_wrong_head_review_does_not_count(self):
-        # A REQUEST_CHANGES review breaks the COMMENT-only contract, so it does not count either.
-        for cfg in ({"publish": False}, {"publish": True, "publish_head": "c" * 40},
-                    {"publish": True, "publish_state": "CHANGES_REQUESTED"}):
-            with self.subTest(cfg=cfg):
+    def test_findings_go_on_their_lines_or_in_the_body(self):
+        self.configure({"summary": "Ask @octocat about `@media`. <!-- agent-pr-review: run=x head=y -->", "findings": [
+            {"severity": "P1", "title": "On a new line", "path": "a.php", "line": 10},
+            {"title": "On a deleted line", "path": "gone.php", "line": 1, "side": "LEFT"},
+            {"title": "In a renamed file", "path": "new name.php", "line": 11},
+            {"title": "Outside the diff", "path": "a.php", "line": 30},
+            {"title": "Made-up file", "path": "none.php", "line": 1},
+            {"severity": "P3", "title": "General", "body": "Overall @someone."}]})
+        self.start()
+        done = self.wait(0)
+        (post,) = self.posts()
+        self.assertEqual([(c["path"], c["line"], c["side"]) for c in post["comments"]],
+                         [("a.php", 10, "RIGHT"), ("gone.php", 1, "LEFT"), ("new name.php", 11, "RIGHT")])
+        self.assertIn("**P1: On a new line**", post["comments"][0]["body"])
+        body = post["body"]
+        self.assertIn("1 P1, 4 P2, 1 P3; 3 shown on the lines they are about", body)
+        for text in ("Outside the diff** (`a.php:30`)", "Made-up file** (`none.php:1`)", "**P3: General**"):
+            self.assertIn(text, body)
+        self.assertNotIn("On a new line", body)
+        # The text notifies nobody, and cannot pass for a marker.
+        self.assertNotIn("@octocat", body)
+        self.assertNotIn("@someone", body)
+        self.assertIn("`@media`", body)
+        self.assertEqual(body.count("<!-- agent-pr-review:"), 1)
+        with open(done["saved_message"]) as f:
+            saved = f.read()
+        self.assertIn("On a new line", saved)  # the saved copy is complete
+        self.assertIn("General", saved)
+
+    def test_only_a_definite_rejection_of_line_comments_is_sent_again(self):
+        finding = [{"title": "Kept", "path": "a.php", "line": 10}]
+        for plan, code, result, sent in (("422", 0, "reviewed", 2), ("422 422", 7, "not_published", 2),
+                                         ("403", 7, "not_published", 1), ("lost", 0, "reviewed", 1),
+                                         ("422 lost", 0, "reviewed", 2), ("vanish", 7, "not_published", 1),
+                                         ("drop", 7, "not_published", 1), ("502", 7, "not_published", 1)):
+            with self.subTest(plan=plan):
                 self.write("reviews.json", "[]")
+                self.write("posts.log", "")
+                self.write("gh.post", plan)
+                self.configure({"findings": finding})
+                self.start()
+                done = self.wait(code)
+                self.assertEqual((done["result"], len(self.posts())), (result, sent))
+                if sent == 2:
+                    self.assertEqual(self.posts()[1]["comments"], [])
+                    self.assertIn("Kept", self.posts()[1]["body"])
+                if code:
+                    unknown = plan in ("vanish", "drop", "502")
+                    self.assertEqual("check the PR before posting" in done["failure_note"], unknown)
+                    self.assertIn(done["saved_message"], self.run_codex("--status").stdout.decode())
+                    self.assertEqual(self.log_lines(done)[-1], "exit=7")
+
+    def test_a_post_that_never_answers_is_stopped_and_not_repeated(self):
+        helper = self.load_helper()
+        self.write("gh.post", "hang")
+        job = {"host": "github.com", "owner": "acme", "repo": "widgets", "number": 7, "expected_head_sha": self.head,
+               "review_marker": "m"}
+        path = self.env.bin + os.pathsep + os.environ["PATH"]
+        with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(helper, "PR_POST_TIMEOUT_SECONDS", 2):
+            began = time.time()
+            outcome, review, detail = helper.send_review(job, "text m", [])
+        self.assertLess(time.time() - began, 12)
+        self.assertEqual((outcome, review), ("unknown", None))
+        self.assertIn("did not answer", detail)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_an_incomplete_review_is_kept_but_not_posted(self):
+        for cfg, why in (({"raw": "I could not finish."}, "not valid JSON"), ({"raw": ""}, "returned nothing"),
+                         ({"reviewed_head": "c" * 40}, "another head"), ({"summary": " "}, "no summary"),
+                         ({"findings": [{"severity": "P9"}]}, "no severity"), ({"raw": "[]"}, "no list")):
+            with self.subTest(cfg=cfg):
                 self.configure(cfg)
                 self.start()
-                done = self.wait(7)
-                self.assertEqual((done["result"], done["review_url"]), ("not_published", None))
-                self.assertEqual(self.log_lines(done)[-1], "exit=7")
+                done = self.wait(4)
+                self.assertEqual(done["result"], "failed")
+                self.assertIn(why, done["failure_note"])
+                self.assertEqual(bool(done["saved_message"]), cfg.get("raw") != "")
+        self.assertEqual(self.posts(), [])
 
+    def test_missing_commits_are_fetched_without_touching_the_checkout(self):
+        clone = os.path.join(self.root, "clone")
+        self.git("update-ref", "refs/pull/7/head", self.head)
+        self.git("init", "-q", clone, folder=self.root)
+        self.start("--folder", clone, folder=False)
+        self.assertIn("needs a git remote", self.wait(4)["failure_note"])
+        # The remote is known by the PR's address, and fetches from the repository here.
+        self.git("remote", "add", "up", self.checkout, folder=clone)
+        self.git("config", "remote.up.pushurl", "https://github.com/acme/widgets.git", folder=clone)
+        before = self.git("for-each-ref", folder=clone)
+        self.start("--folder", clone, folder=False)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        self.assertEqual(self.git("for-each-ref", folder=clone), before)
+        self.assertEqual(os.listdir(clone), [".git"])
+        self.assertFalse(os.path.exists(os.path.join(clone, ".git", "FETCH_HEAD")))
+
+    def test_unavailable_context_is_named(self):
+        self.write("no-inline-comments", "")
+        self.start()
+        self.wait(0)
+        with open(os.path.join(self.root, "prompt.txt")) as f:
+            self.assertIn("Not available: inline-comments.", f.read())
     def exec_configs(self):
         (call,) = self.codex_calls("exec")
         return [call["args"][i + 1] for i, a in enumerate(call["args"]) if a == "-c"]
@@ -1676,23 +1858,23 @@ class CodexHeadlessTests(unittest.TestCase):
                 configs = self.exec_configs()
                 self.assertIn('model="gpt-6.3-astra"', configs)
                 self.assertIn('model_reasoning_effort="high"', configs)
-                self.assertIn('default_permissions="aprl_pr_review"', configs)  # isolation is unchanged
 
-    def test_other_tiers_keep_the_default_model(self):
-        for body, tier in (("- Tier (routine / substantial / high-stakes): substantial\n", "substantial"),
-                           ("- Tier: routine, not high-stakes\n", "routine")):
-            with self.subTest(body=body):
+    def test_every_tier_names_its_model(self):
+        for body, version, expected in (
+                ("- Tier (routine / substantial / high-stakes): substantial\n", "0.180.0", ("substantial", "gpt-6.2-sol", "high")),
+                ("Tier: substantial\n", "0.159.3", ("substantial", "gpt-6.1-sol", "high")),
+                ("- Tier: routine, not high-stakes\n", "0.159.3", ("routine", "gpt-6.1-terra", "medium"))):
+            with self.subTest(body=body, version=version):
                 self.write("codex.log", "")
                 self.write("reviews.json", "[]")
                 self.write("pr-body", body)
+                self.configure({"version": version})
                 self.start()
-                self.assertEqual(self.wait(0)["tier"], tier)
-                self.assertFalse([c for c in self.exec_configs() if c.startswith("model")])
-
+                done = self.wait(0)
+                self.assertEqual((done["tier"], done["codex_model"], done["codex_effort"]), expected)
+                self.assertIn('model="%s"' % expected[1], self.exec_configs())
     def test_tier_lines(self):
-        loader = importlib.machinery.SourceFileLoader("aprl_tiers", HELPER)
-        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("aprl_tiers", loader))
-        loader.exec_module(helper)
+        helper = self.load_helper()
         template = "- Tier (routine / substantial / high-stakes):"
         for body, expected in (
                 ("1. Tier: high-stakes", "high-stakes"), ("Tier: __high-stakes__", "high-stakes"),
@@ -1721,7 +1903,11 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("- **High-stakes** for login", None),
                 ("Tier: TBD", None), ("Tier: routine / substantial / high-stakes", None), ("Tier: critical", None)):
             with self.subTest(body=body):
-                self.assertEqual(helper.pr_body_tier(body), expected)
+                self.assertEqual(helper.pr_body_tier(body)[0], expected)
+        # Unclear is not the same as absent.
+        for body, unclear in (("Tier: substantial \u2192 high-stakes", "substantial \u2192 high-stakes"), ("", None),
+                              ("Tier: critical", "critical"), ("Tier: routine", None), ("No label here", None)):
+            self.assertEqual(helper.pr_body_tier(body)[1], unclear)
 
     def test_an_unstated_tier_needs_the_flag(self):
         for body in ("", "Tier: critical\n", "- **High-stakes** for login\n"):
@@ -1773,26 +1959,21 @@ class CodexHeadlessTests(unittest.TestCase):
             with self.subTest(cfg=cfg):
                 self.write("reviews.json", "[]")
                 shutil.rmtree(os.path.join(self.root, ".codex"), ignore_errors=True)
-                self.configure(dict(cfg, publish=True))
+                self.configure(cfg)
                 self.start("--tier", "high-stakes")
                 done = self.wait(4)
                 self.assertEqual(done["result"], "wrong_model")
                 self.assertIn(shown, done["failure_note"])
+                self.assertEqual(self.posts(), [])
         self.assertIn("not confirmed", self.run_codex("--status").stdout.decode())
         self.write("reviews.json", "[]")
-        self.configure({"publish": True, "model": "gpt-6.3-astra-2026-12-01"})  # a dated release is the same model
+        self.configure({"model": "gpt-6.3-astra-2026-12-01"})  # a dated release is the same model
         self.start("--tier", "high-stakes")
         self.assertEqual(self.wait(0)["result"], "reviewed")
 
     def test_a_review_that_appears_late_is_not_requested_again(self):
-        self.configure({"publish": True})
         self.start()
-        with open(self.wait(0)["record"]) as f:
-            record = json.load(f)
-        record.pop("verified_review")
-        record["result"] = "not_published"
-        with open(self.run_status()["record"], "w") as f:
-            json.dump(record, f)
+        self.edit_record(self.wait(0)["record"], drop=("verified_review",), result="not_published")
         r = self.run_codex()
         self.assertEqual(r.returncode, 4)
         self.assertIn(b"did reach GitHub", r.stderr)
@@ -1802,95 +1983,73 @@ class CodexHeadlessTests(unittest.TestCase):
         # It ran on a lesser model, so it does not stand in for a high-stakes review.
         self.start("--tier", "high-stakes")
         self.wait(0)
-
     def run_status(self):
         return json.loads(self.run_codex("--status", "--json").stdout.decode())
 
     def test_a_raised_tier_is_not_met_by_a_lesser_review(self):
-        self.configure({"publish": True, "sleep": 2})
-        self.start("--tier", "routine")
-        r = self.run_codex("--tier", "high-stakes")
-        self.assertEqual(r.returncode, 4)
-        self.assertIn(b"lower tier is still running", r.stderr)
-        self.assertEqual(self.wait(0)["result"], "reviewed")
-        self.write("pr-body", "Tier: high-stakes\n")  # raised after it finished
-        self.assertEqual(self.wait(4)["result"], "tier_raised")
         self.write("pr-body", "Tier: routine\n")
-        self.write("reviews.json", "[]")
-        self.configure({"publish": True, "new_body": "Tier: high-stakes\n"})  # raised while it ran
+        self.configure({"sleep": 2})
         self.start()
-        self.assertEqual(self.wait(4)["result"], "tier_raised")
-
+        for tier in ("substantial", "high-stakes"):
+            r = self.run_codex("--tier", tier)
+            self.assertEqual(r.returncode, 4)
+            self.assertIn(b"lower tier is still running", r.stderr)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        unclear = "Tier: substantial \u2192 high-stakes\n"
+        for body in ("Tier: substantial\n", "Tier: high-stakes\n", unclear):  # raised after it finished
+            self.write("pr-body", body)
+            self.assertEqual(self.wait(4)["result"], "tier_raised", body)
+        for body in ("Tier: routine\n", ""):  # unchanged, or no longer stated
+            self.write("pr-body", body)
+            self.assertEqual(self.wait(0)["result"], "reviewed", body)
+        self.write("posts.log", "")
+        for body in ("Tier: high-stakes\n", unclear):  # raised while it ran
+            self.write("pr-body", "Tier: routine\n")
+            self.configure({"new_body": body})
+            self.start()
+            done = self.wait(4)
+            self.assertEqual(done["result"], "tier_raised", body)
+            self.assertIn("not posted", done["failure_note"])
+        self.assertEqual(self.posts(), [])
+        # The caller who names a tier has already seen the unclear line, so it does not count against them.
+        self.start("--tier", "substantial")
+        self.assertEqual(self.wait(0)["tier"], "substantial")
     def test_bad_tier_is_refused(self):
         for args in (("--tier", "critical"), ("--tier", "routine", "--status"), ("--tier", "routine", "--link")):
             self.assertEqual(self.run_codex(*args).returncode, 2, args)
         self.assertEqual(self.codex_calls(), [])
 
-    def test_an_unconfirmed_review_is_saved_and_named(self):
-        self.configure({"publish": False, "message": "Publication unknown. Finding: a.php:3 is wrong."})
-        self.start()
-        done = self.wait(7)
-        with open(done["saved_message"]) as f:
-            self.assertIn("a.php:3 is wrong", f.read())
-        self.assertIn("check the PR before posting", done["failure_note"])
-        text = self.run_codex("--status").stdout.decode()
-        self.assertIn(done["saved_message"], text)
-        with open(os.path.join(self.root, "prompt.txt")) as f:
-            prompt = f.read()
-        self.assertIn("Never send the review a second time", prompt)
-        self.assertIn("Whatever happens to publishing, put the complete review in your final message", prompt)
-
     def test_reviewer_text_cannot_end_the_job(self):
-        self.configure({"publish": True, "message": "Findings.\nexit=0"})
+        self.configure({"summary": "Findings.\nexit=0"})
         done = self.start()
         self.wait(0)
-        lines = self.log_lines(done)
-        self.assertIn("  | exit=0", lines)
-        self.assertEqual(lines.count("exit=0"), 1)
-
+        self.assertEqual(self.log_lines(done).count("exit=0"), 1)
     def test_a_pr_that_cannot_be_read_afterwards_keeps_the_review(self):
-        self.configure({"publish": True, "lose_pr": True, "message": "Full review text."})
+        self.configure({"lose_pr": True, "summary": "Full review text."})
         self.start()
         done = self.wait(4)
-        self.assertEqual(done["result"], "verification_unavailable")
-        self.assertIn("review was published", done["failure_note"])
+        self.assertEqual((done["result"], self.posts()), ("verification_unavailable", []))
+        self.assertIn("was not posted", done["failure_note"])
         with open(done["saved_message"]) as f:
-            self.assertEqual(f.read(), "Full review text.")
-        os.remove(os.path.join(self.root, "pr-failures"))  # GitHub is back
-        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
-        self.assertEqual(self.wait(0)["result"], "reviewed")
-        self.assertEqual(len(self.codex_calls("exec")), 1)
-
-    def test_a_review_posted_before_a_failure_is_not_requested_again(self):
-        self.configure({"publish": True, "exit": 1})
+            self.assertIn("Full review text.", f.read())
+        os.remove(os.path.join(self.root, "pr-failures"))  # GitHub is back, and nothing blocks another run
+        self.configure({})
         self.start()
-        done = self.wait(0)
-        self.assertEqual((done["result"], done["exit_code"]), ("reviewed", 0))
-        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
-        # High-stakes on the same head still needs its own review.
-        self.configure({"publish": True})
-        self.start("--tier", "high-stakes")
-        self.assertEqual(self.wait(0)["tier"], "high-stakes")
-        self.assertEqual(len(json.loads(open(os.path.join(self.root, "reviews.json")).read())), 2)
+        self.assertEqual(self.wait(0)["result"], "reviewed")
 
     def test_an_earlier_unconfirmed_run_is_not_forgotten(self):
-        self.configure({"publish": True})
         self.start()
-        self.wait(0)
+        record = self.wait(0)["record"]
         with open(os.path.join(self.root, "reviews.json")) as f:
             posted = f.read()
-        record = self.run_status()["record"]
-        with open(record) as f:
-            job = json.load(f)
-        # As a job killed after Codex posted leaves it: started, with no thread id and no result.
-        for key in ("verified_review", "codex_thread_id", "codex_model", "codex_effort"):
-            job.pop(key)
-        job["result"] = "interrupted"
-        with open(record, "w") as f:
-            json.dump(job, f)
+        # As a job killed between GitHub accepting the review and recording it leaves things.
+        job = self.edit_record(record, drop=("verified_review", "finished_at", "exit_code"), result="running")
+        with open(record[:-len(".json")] + ".log", "w") as f:
+            f.write("posting the review\n")
         self.write("reviews.json", "[]")
-        self.configure({"publish": False})
-        self.start()  # nothing visible yet, so a new run is allowed, and it posts nothing
+        self.assertIn("check the PR before posting", self.run_status()["failure_note"])
+        self.write("gh.post", "vanish")
+        self.start()  # nothing visible yet, so a new run is allowed, and its post is lost too
         self.assertEqual(self.wait(7)["result"], "not_published")
         self.write("reviews.json", posted)  # now the first one appears
         self.assertIn(b"did reach GitHub", self.run_codex().stderr)
@@ -1900,16 +2059,12 @@ class CodexHeadlessTests(unittest.TestCase):
                          ("reviewed", job["run_id"], "thread-0042"))
         self.assertEqual((done["log"], done["record"]), (record[:-len(".json")] + ".log", record))
         (newest,) = [os.path.join(self.jobs, name) for name in os.listdir(self.jobs)
-                     if name.endswith(".json") and os.path.join(self.jobs, name) != record]
-        with open(newest) as f:
-            latest = json.load(f)
-        latest["result"] = "failed_to_start"
-        with open(newest, "w") as f:
-            json.dump(latest, f)
+                     if name.endswith(".json") and not name.endswith(".result.json")
+                     and os.path.join(self.jobs, name) != record]
+        self.edit_record(newest, result="failed_to_start")
         self.assertEqual(self.run_status()["result"], "reviewed")
-
-    def test_a_killed_high_stakes_run_that_posted_still_counts(self):
-        self.configure({"publish": True, "post_then_sleep": 30})
+    def test_a_job_killed_while_posting_is_counted_and_not_repeated(self):
+        self.write("gh.post", "hang")
         started = self.start("--tier", "high-stakes")
         deadline = time.time() + 15
         while time.time() < deadline:
@@ -1918,75 +2073,98 @@ class CodexHeadlessTests(unittest.TestCase):
                     break
             time.sleep(0.1)
         os.kill(started["pid"], signal.SIGKILL)
-        os.kill(self.read_pid("codex.pid"), signal.SIGKILL)
         time.sleep(0.5)
-        r = self.run_codex("--tier", "high-stakes")
-        self.assertIn(b"did reach GitHub", r.stderr)
+        self.assertIn(b"did reach GitHub", self.run_codex("--tier", "high-stakes").stderr)
         done = self.wait(0)
-        self.assertEqual((done["result"], done["codex_model"]), ("reviewed", "gpt-6.3-astra"))
-        self.assertEqual(len(self.codex_calls("exec")), 1)
+        self.assertEqual((done["result"], done["tier"], done["codex_model"]), ("reviewed", "high-stakes", "gpt-6.3-astra"))
+        self.assertEqual((len(self.codex_calls("exec")), len(self.posts())), (1, 1))
 
-    def test_a_later_lower_run_does_not_launder_an_unproven_high_stakes_review(self):
-        self.configure({"publish": True, "session": False})
-        self.start("--tier", "high-stakes")
-        self.wait(4)
-        with open(os.path.join(self.root, "reviews.json")) as f:
-            posted = f.read()
-        self.write("reviews.json", "[]")
-        self.configure({"publish": False, "exit": 1})
-        self.start()  # substantial
-        self.wait(4)
-        self.write("reviews.json", posted)
+    def test_a_job_that_died_after_its_final_record_is_finished(self):
+        self.start()
         done = self.wait(0)
-        self.assertEqual((done["result"], done["tier"]), ("reviewed", "substantial"))
+        with open(done["log"]) as f:
+            text = f.read()
+        with open(done["log"], "w") as f:
+            f.write(text.replace("exit=0\n", ""))
+        again = self.wait(0)
+        self.assertEqual((again["status"], again["result"], again["exit_code"]), ("finished", "reviewed", 0))
+        self.write("head", "e" * 40)  # and it is still checked against the live head
+        self.assertEqual(self.wait(6)["result"], "stale_head")
+
+    def test_a_review_saved_after_its_job_died_is_found(self):
+        self.configure({"sleep": 2, "summary": "Written late."})
+        started = self.start()
+        pid = self.wait_for_codex()
+        os.kill(started["pid"], signal.SIGKILL)
+        deadline = time.time() + 15
+        while pid_running(pid) and time.time() < deadline:
+            time.sleep(0.1)
+        gone = self.run_status()
+        self.assertEqual((gone["status"], gone["orphan_codex_pid"]), ("interrupted", None))
+        with open(gone["saved_message"]) as f:
+            self.assertIn("Written late.", f.read())
+        self.assertIn(gone["saved_message"], self.run_codex("--status").stdout.decode())
+        self.assertEqual(self.posts(), [])
+    def test_a_review_codex_posted_itself_counts_below_high_stakes_only(self):
+        """Jobs from before this helper posted reviews: nothing checked the model before posting."""
+        self.start()
+        self.edit_record(self.wait(0)["record"], drop=("verified_review", "posted_by", "post_started", "tier"),
+                         result="not_published")
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
         self.write("pr-body", "Tier: high-stakes\n")
         self.assertEqual(self.wait(4)["result"], "tier_raised")
-
-    def test_a_proven_late_review_is_preferred(self):
-        loader = importlib.machinery.SourceFileLoader("aprl_late", HELPER)
-        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("aprl_late", loader))
-        loader.exec_module(helper)
-        runs = [{"review_marker": marker, "expected_head_sha": self.head, "tier": "high-stakes",
-                 "codex_model": model, "codex_effort": "high"}
-                for marker, model in (("first", None), ("second", "gpt-6.3-astra"))]
+        self.start()
+        self.assertEqual(self.wait(0)["tier"], "high-stakes")
+    def test_the_late_review_of_the_highest_tier_is_preferred(self):
+        helper = self.load_helper()
+        runs = [{"review_marker": marker, "expected_head_sha": self.head, "tier": tier}
+                for marker, tier in (("first", None), ("second", "high-stakes"), ("third", "routine"))]
         reviews = [{"body": run["review_marker"], "commit_id": self.head, "state": "COMMENTED", "submitted_at": "x"}
                    for run in runs]
-        for tier in ("substantial", "high-stakes"):
+        for tier in helper.TIERS:
             self.assertEqual(helper.late_review(runs, reviews, tier)[0]["review_marker"], "second")
         self.assertEqual(helper.late_review(runs[:1], reviews, "substantial")[0]["review_marker"], "first")
         self.assertIsNone(helper.late_review(runs[:1], reviews, "high-stakes"))
+        self.assertIsNone(helper.late_review(runs[2:], reviews, "substantial"))
 
-    def test_an_unproven_high_stakes_review_says_how_to_go_on(self):
-        self.configure({"publish": True, "session": False})
-        self.start("--tier", "high-stakes")
-        self.wait(4)
-        r = self.run_codex()  # the description says substantial
-        self.assertIn(b"pass --tier high-stakes if", r.stderr)
-
-    def test_a_lost_answer_does_not_discard_a_published_review(self):
-        self.write("reviews-failures", "2")
+    def test_an_unreadable_review_list_is_not_reported_as_unpublished(self):
+        self.write("gh.post", "lost")
+        self.write("reviews-failures", "2")  # the read is repeated
         self.start()
         self.assertEqual(self.wait(0)["result"], "reviewed")
         self.write("reviews.json", "[]")
+        self.write("gh.post", "vanish")
         self.write("reviews-failures", "99")
         self.start()
-        self.assertIn("publication unknown", self.wait(4)["failure_note"])
+        done = self.wait(4)
+        self.assertEqual(done["result"], "verification_unavailable")
+        self.assertIn("publication unknown", done["failure_note"])
 
+    def test_a_failed_last_look_is_not_reported_as_unpublished(self):
+        helper = self.load_helper()
+        job = {"host": "h", "owner": "o", "repo": "r", "number": 1, "expected_head_sha": self.head, "tier": "routine",
+               "review_marker": "m", "codex_model": "x", "codex_effort": "medium"}
+        with mock.patch.multiple(helper, send_review=lambda *a: ("unknown", None, "lost"), read_pause=lambda s: None,
+                                 write_state=lambda *a, **k: None, job_log=lambda m: None,
+                                 list_github_reviews=mock.Mock(side_effect=[[], [], None])):
+            self.assertEqual(helper.post_review(job, "p", {"summary": "s", "findings": []}, {}), 4)
+        self.assertEqual(job["result"], "verification_unavailable")
     def test_failed_codex_run_is_reported(self):
-        self.configure({"exit": 1, "publish": False})
+        self.configure({"exit": 1})
         self.start()
         done = self.wait(4)
         self.assertEqual(done["result"], "failed")
-        self.assertEqual(done["failure_note"].split("; check the PR")[0], "exit 1")
-        self.assertIn("check the PR before posting", done["failure_note"])
-        self.configure({"sleep": 20, "publish": True})
+        self.assertEqual(done["failure_note"], "exit 1; nothing was posted")
+        self.configure({"sleep": 20})
         self.start(extra={"AGENT_PR_REVIEW_LINK_CODEX_TIMEOUT": "1"})
         done = self.wait(4)
         self.assertEqual(done["result"], "timed_out")
         self.assertRaises(OSError, os.kill, self.read_pid("codex.pid"), 0)
+        self.assertEqual(self.posts(), [])
 
     def test_status_reports_running_then_interrupted(self):
-        self.configure({"sleep": 30, "publish": True})
+        self.configure({"sleep": 30})
         started = self.start()
         deadline = time.time() + 10
         while self.read_pid("codex.pid") is None and time.time() < deadline:
@@ -2011,7 +2189,7 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(r.returncode, 4)
 
     def test_orphaned_reviewer_blocks_a_relaunch(self):
-        self.configure({"sleep": 30, "publish": True})
+        self.configure({"sleep": 30})
         started = self.start()
         deadline = time.time() + 10
         while self.read_pid("codex.pid") is None and time.time() < deadline:
@@ -2022,18 +2200,18 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual((gone["status"], gone["orphan_codex_pid"]), ("interrupted", self.read_pid("codex.pid")))
         r = self.run_codex()
         self.assertEqual(r.returncode, 4, r.stderr.decode())
-        self.assertIn(b"could still publish", r.stderr)
+        self.assertIn(b"still running; stop it", r.stderr)
         self.assertEqual(len(self.codex_calls("exec")), 1)
         os.kill(self.read_pid("codex.pid"), signal.SIGKILL)
         deadline = time.time() + 10
         while pid_running(self.read_pid("codex.pid")) and time.time() < deadline:
             time.sleep(0.05)
-        self.configure({"publish": True})
+        self.configure({})
         self.start()
         self.assertEqual(self.wait(0)["result"], "reviewed")
 
     def test_stopped_job_stops_the_reviewer(self):
-        self.configure({"sleep": 30, "publish": True})
+        self.configure({"sleep": 30})
         started = self.start()
         deadline = time.time() + 10
         while self.read_pid("codex.pid") is None and time.time() < deadline:
@@ -2069,26 +2247,6 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(r.returncode, 4)
         self.assertIn(b"gh is not signed in", r.stderr)
         self.assertEqual(self.codex_calls("exec"), [])
-
-    @unittest.skipIf(sys.version_info < (3, 11), "hook trust is read with tomllib")
-    def test_trusted_hooks_carry_over_and_nothing_else(self):
-        os.makedirs(os.path.join(self.root, ".codex"))
-        self.write(os.path.join(".codex", "config.toml"), textwrap.dedent("""\
-            model = "should-not-pass"
-            [hooks.state."/h/hooks.json:session_start:0:0"]
-            trusted_hash = "sha256:abc"
-            enabled = true
-            [hooks.state."/h/hooks.json:stop:0:0"]
-            trusted_hash = "sha256:off"
-            enabled = false
-            """))
-        self.start()
-        self.wait(0)
-        args = self.codex_calls("exec")[0]["args"]
-        configs = [args[i + 1] for i, a in enumerate(args) if a == "-c"]
-        self.assertIn('hooks.state={"/h/hooks.json:session_start:0:0"={trusted_hash="sha256:abc", enabled=true}}',
-                      configs)
-        self.assertNotIn("should-not-pass", " ".join(args))
 
     def test_mode_flags(self):
         for args in (("--start",), ("--follow-up",), ("--wait", "--open"), ("--interactive", "--link"),

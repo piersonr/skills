@@ -35,20 +35,18 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      are woken when it ends. `--status [--json]` reports `running`, `finished`
      (with the result and the review URL) or `interrupted`.
      The reviewer runs `codex exec` on the ChatGPT login. It never uses an API
-     key, and it never runs in CI. Its filesystem is read-only, and its shell can
-     reach only the PR's GitHub host. It is not read-only on GitHub: it
-     publishes with the user's own `gh` token, which could also push or merge,
-     and only its instructions hold it to one review. It reviews the head
-     resolved when the job started and publishes its own COMMENT review, the way
-     the repository's instructions require. Hook-based publishers need Python
-     3.11 or newer, which carries the user's hook trust over. For a re-review after fixes, run it again on the new
-     head.
-     A high-stakes PR is reviewed by GPT-6.3 Astra at high effort. The job reads
-     the tier from the PR description's `Tier:` line, or from
+     key, and it never runs in CI. It has a read-only filesystem, no network and
+     no GitHub token. It reviews the head resolved when the job started, using PR
+     context the helper saves for it, and returns its findings. The helper then
+     posts them as one COMMENT review, labelled as Codex's, with the user's `gh`
+     login. It does not use the repository's own review publisher. For a
+     re-review after fixes, run it again on the new head.
+     The tier sets the model: GPT-6.1 Terra at medium effort for routine, GPT-6.2
+     Sol at high effort for substantial (GPT-6.1 Sol on an older Codex CLI), and
+     GPT-6.3 Astra at high effort for high-stakes. The job reads the tier from the PR description's `Tier:` line, or from
      `--tier routine|substantial|high-stakes`, and uses the higher. Pass
      `--tier` whenever you know it. The job refuses to start if it finds no tier,
-     or if no installed Codex CLI supports the high-stakes model, and never falls
-     back to a lesser one.
+     or if no installed Codex CLI supports the tier's model.
      `--interactive` (formerly `--open`, which still works) is the opt-out. It
      opens the Codex app with the request typed in, and nothing is sent until the
      user presses Enter.
@@ -64,19 +62,21 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    - 3: the app could not be opened, and the output still carries the link.
    - 5: Codex is not logged in with ChatGPT.
    - 6: the head moved.
-   - 7: no published review on the expected head carries the run's marker.
+   - 7: the review is finished but not on GitHub: GitHub refused it, or it was
+     sent and does not appear.
    - 8: the background job failed to start.
    - 4: any other operational failure, including a failed or timed-out Codex
-     run, no Codex CLI that supports the high-stakes model, `wrong_model` (Codex's session record does not show the
-     required model and effort), `tier_raised` (the PR became high-stakes after a
-     lesser review), or `verification_unavailable` (GitHub could not be read, so
-     publication is unknown). Also a refused start: a lower-tier review of this
+     run, no Codex CLI that supports the tier's model, `wrong_model` (Codex's
+     session record does not show the required model and effort, so nothing was
+     posted), `tier_raised` (the PR's tier was raised, or its tier line became
+     unclear, after the review started), or `verification_unavailable` (GitHub
+     could not be read; the note says whether the review was sent). Also a refused start: a lower-tier review of this
      head is still running, or the last review did reach GitHub, in which case
      `--status` now counts it.
 
-   If a finished review could not be confirmed on GitHub, the status names the
-   file with the reviewer's saved final message. Check the PR first, because the
-   review may have been accepted. Show the user the saved text, but never post it
+   If a finished review was not posted, or could not be confirmed on GitHub, the
+   status names the file with the whole review. If the note says to check the PR,
+   do that first, because the review may have been accepted. Show the user the saved text, but never post it
    as a review from the authoring session; it does not count as published.
 
    The job's log ends with `exit=<code>`.
