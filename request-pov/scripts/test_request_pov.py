@@ -757,6 +757,21 @@ class RequestPovTests(PovFixture):
         self.assertEqual("openai", result["requested_lineage"])
         self.assertEqual("~openai/gpt-sol-latest", result["requested_model"])
 
+    def test_astra_class_resolves_to_pinned_version(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"POV_OPENAI_MODEL": "openai/gpt-5.6-terra"},
+            clear=True,
+        ):
+            status, stdout, _ = self.invoke(
+                ["--model-class", "astra", "--caller-lineage", "anthropic",
+                 "--prompt", "review this", "--dry-run", "--json"]
+            )
+        result = json.loads(stdout)
+        self.assertEqual(0, status)
+        self.assertEqual("openai", result["requested_lineage"])
+        self.assertEqual("openai/gpt-6.3-astra", result["requested_model"])
+
     def test_sol_class_refuses_same_lineage_and_conflicting_lineage(self) -> None:
         for extra, diagnostic in (
             (["--caller-lineage", "openai"], "same_lineage_refused"),
@@ -815,10 +830,10 @@ class RequestPovTests(PovFixture):
         self.assertEqual(0, status)
         self.assertEqual("~anthropic/claude-opus-latest", result["requested_model"])
 
-    def test_unspecified_models_default_to_latest_opus_and_sol(self) -> None:
+    def test_unspecified_models_default_to_latest_opus_and_astra(self) -> None:
         for caller, target, expected in (
             ("openai", "anthropic", "~anthropic/claude-opus-latest"),
-            ("anthropic", "openai", "~openai/gpt-sol-latest"),
+            ("anthropic", "openai", "openai/gpt-6.3-astra"),
         ):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, {}, clear=True):
                 status, stdout, _ = self.invoke(
