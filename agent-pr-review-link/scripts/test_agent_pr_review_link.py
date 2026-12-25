@@ -1898,11 +1898,13 @@ class CodexHeadlessTests(unittest.TestCase):
         # Everything shown belongs to the run that posted it, not to the later one.
         self.assertEqual((done["result"], done["run_id"], done["codex_thread_id"]),
                          ("reviewed", job["run_id"], "thread-0042"))
-        self.assertEqual(done["log"], record[:-len(".json")] + ".log")
-        with open(self.run_status()["record"]) as f:
+        self.assertEqual((done["log"], done["record"]), (record[:-len(".json")] + ".log", record))
+        (newest,) = [os.path.join(self.jobs, name) for name in os.listdir(self.jobs)
+                     if name.endswith(".json") and os.path.join(self.jobs, name) != record]
+        with open(newest) as f:
             latest = json.load(f)
         latest["result"] = "failed_to_start"
-        with open(self.run_status()["record"], "w") as f:
+        with open(newest, "w") as f:
             json.dump(latest, f)
         self.assertEqual(self.run_status()["result"], "reviewed")
 
@@ -1923,6 +1925,22 @@ class CodexHeadlessTests(unittest.TestCase):
         done = self.wait(0)
         self.assertEqual((done["result"], done["codex_model"]), ("reviewed", "gpt-6.3-astra"))
         self.assertEqual(len(self.codex_calls("exec")), 1)
+
+    def test_a_later_lower_run_does_not_launder_an_unproven_high_stakes_review(self):
+        self.configure({"publish": True, "session": False})
+        self.start("--tier", "high-stakes")
+        self.wait(4)
+        with open(os.path.join(self.root, "reviews.json")) as f:
+            posted = f.read()
+        self.write("reviews.json", "[]")
+        self.configure({"publish": False, "exit": 1})
+        self.start()  # substantial
+        self.wait(4)
+        self.write("reviews.json", posted)
+        done = self.wait(0)
+        self.assertEqual((done["result"], done["tier"]), ("reviewed", "substantial"))
+        self.write("pr-body", "Tier: high-stakes\n")
+        self.assertEqual(self.wait(4)["result"], "tier_raised")
 
     def test_an_unproven_high_stakes_review_says_how_to_go_on(self):
         self.configure({"publish": True, "session": False})

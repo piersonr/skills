@@ -2112,8 +2112,13 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
                            review_url=late[1]["url"])
             # An earlier run may have posted it, so describe the run whose review this is.
             summary.update({key: late[0].get(key) for key in (
-                "run_id", "tier", "requested_model", "codex_thread_id", "codex_model", "codex_effort",
+                "run_id", "requested_model", "codex_thread_id", "codex_model", "codex_effort",
                 "saved_message", "log")})
+            posted_by = late[0]["log"][:-len(".log")]
+            summary.update(record=posted_by + ".json", pid_file=posted_by + ".pid", pid=job_pid_running(posted_by)[0])
+            # Credit it as high-stakes only with proof; otherwise it counts for the lower tier it was accepted at.
+            if late[0].get("tier") != "high-stakes" or proven_high_stakes(late[0]):
+                summary["tier"] = late[0].get("tier")
     if summary["status"] == "finished" and summary["result"] == "reviewed":
         # A review counts only for the head it examined, so check the live head every time it is reported.
         try:
@@ -2199,12 +2204,16 @@ def unconfirmed_runs(job, head, prefix):
     return [run for run in runs if run.get("expected_head_sha") == head]
 
 
+def proven_high_stakes(run):
+    return run.get("tier") == "high-stakes" and ran_as_required(
+        HIGH_STAKES_MODEL, (run.get("codex_model") or "").split(", "), [run.get("codex_effort")])
+
+
 def late_review(runs, reviews, tier):
     """(run, review) for one of RUNS that did reach GitHub and is good enough for TIER, or None."""
     for run in runs:
         review = find_verified_review(run, reviews, states=("COMMENTED",))
-        if review and (tier != "high-stakes" or (run.get("tier") == tier and ran_as_required(
-                HIGH_STAKES_MODEL, (run.get("codex_model") or "").split(", "), [run.get("codex_effort")]))):
+        if review and (tier != "high-stakes" or proven_high_stakes(run)):
             return run, review
     return None
 
