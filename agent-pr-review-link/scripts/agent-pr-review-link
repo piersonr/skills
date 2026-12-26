@@ -521,7 +521,7 @@ def pr_body_tier(body):
             source = line
         elif listed and not row and source is not previous:
             source = None
-        elif box and box.group(1) == " ":
+        elif box and box.group(1) == " " and not re.search(r"\[[xX]\]", shown[box.end():]):  # boxes may share a line
             listed = True
             continue
         if above and box and any(re.match(r"(?:%s)\s*(?:$|[^\w\s])" % above.pattern, text, re.I) for text in texts):

@@ -2400,6 +2400,7 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Use `<!--` here\nTier: routine", "routine"), ("<!-- a\n```\n-->\nTier: routine", "routine"),
                 ("Tier: routine\n- [x] <!-- not High-stakes --> Routine\n[ ] High-stakes\n[x] Tests pass", "routine"),
                 ("Tier: routine\n\n- [x] The tier is right\n- [x] Tests pass\n\nNo high-stakes code.", "routine"),
+                ("Tier: routine\n\nPick a tier:\n[ ] High-stakes [ ] Substantial", "routine"),
                 ("- a\n  ```\n  x\n  ```\nTier: routine\n\n    ~~~\n    x", "routine"),
                 ("<!-- Fill this in -->\n```sh\nrun\n```\nTier: routine\n```\nx", "routine")):
             with self.subTest(body=body):
@@ -2466,7 +2467,9 @@ class CodexHeadlessTests(unittest.TestCase):
                       "- [x] <!-- selected --> High-stakes", "- [x] <!-- a <b> --><!-- c --> **High-stakes**", "- [x] <!--->High-stakes",
                       "- [x] High<!-- x -->-<!-- y -->stakes", "- [x] `<!--` High-stakes `-->`", "Final ti<!-- <b> -->er: high-stakes",
                       "[ ] Routine\n[ ] Substantial\n[x] High-stakes", "> [X] High-stakes", "Pick a tier:\n[ ] Routine\n[x] It is high-stakes",
-                      "- [x] Updated tier:\n  High-stakes", "- [x] Updated tier:\n\n  **High-stakes**", "[x] The tier is now\nhigh-stakes"):
+                      "- [x] Updated tier:\n  High-stakes", "- [x] Updated tier:\n\n  **High-stakes**", "[x] The tier is now\nhigh-stakes",
+                      "## Updated tier\n[ ] Routine [ ] Substantial [x] High-stakes", "## Updated tier\n- [ ] Routine / [ ] Substantial / [X] High-stakes",
+                      "Which tier?\n[ ] Routine<br>[ ] Substantial<br>[x] High-stakes"):
             for body in ("Tier: substantial\n" + other, "Tier: substantial\n- Reason: size\n\n" + other, other + "\n\nTier: routine"):
                 with self.subTest(body=body):
                     tier, problem = helper.pr_body_tier(body)
