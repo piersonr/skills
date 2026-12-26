@@ -27,11 +27,12 @@ State the tier in the pull request description on exactly one line that says not
 Tier: high-stakes
 ```
 
-The value is `routine`, `substantial`, or `high-stakes`. A list marker, bold or code marks, a
-final period, and a template's `Tier (routine / substantial / high-stakes):` label are fine. Put
-the reason on another line. When the tier changes, edit this line rather than adding a second
+The value is `routine`, `substantial`, or `high-stakes`. A `-`, `*`, or `+` bullet, bold or code
+marks, a final period, and a template's `Tier (routine / substantial / high-stakes):` label are fine. Put
+the reason on another line, such as `Reason: ...`. When the tier changes, edit this line rather than adding a second
 one. `agent-pr-review-link codex` interprets no other wording, and refuses to start without this
-line or with a second line that looks like one.
+line or with a second one that looks like it. Below high-stakes, that includes a sentence such as
+"the tier is now high-stakes".
 
 ## What each tier requires
 

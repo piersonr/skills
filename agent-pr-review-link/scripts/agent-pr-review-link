@@ -51,7 +51,7 @@ The PR description must state the tier on exactly one line that says nothing els
 
     Tier: high-stakes
 
-A list marker, bold or code marks, a final period, and the PR template's
+A -, * or + bullet, bold or code marks, a final period, and the PR template's
 "(routine / substantial / high-stakes)" before the colon are fine. Any reason goes on
 another line. No other wording is interpreted: without that line, or with a second
 line that looks like one, the helper refuses to start, whatever --tier says.
@@ -233,10 +233,16 @@ PR_CODEX_DISABLED_FEATURES = QA_CODEX_DISABLED_FEATURES + (
 TIERS = ("routine", "substantial", "high-stakes")
 # The one line that states a PR's tier. The words in brackets are the ones a PR template may carry.
 TIER_LINE_RE = re.compile(r"^ {0,3}(?:[-+] +)?tier(?: \(routine / substantial / high-stakes\))?: *"
-                          r"(routine|substantial|high-stakes)\.? *$", re.I)
-# Any other line that looks like it states one. It is never interpreted: it stops the review until it is fixed.
-TIER_LIKE_RE = re.compile(r"^(?:\w[\w-]* +){0,3}?tier(?: *\([^)]*\))? *(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)"
-                          r"|(?:is|was|now|remains|stays|routine|substantial|high.?stakes)\b)", re.I)
+                          r"(routine|substantial|high-stakes)\.? *$", re.I | re.A)
+# Any other line that looks like it states one is never interpreted: it stops the review until it is fixed.
+# Either it starts with a tier label, or it says somewhere that the tier is, or became, one of the three.
+TIER_NAMES = r"(?:routine|substantial|high.?stakes|tbd|tbc|undecided|pending)\b"
+TIER_LABEL_RE = re.compile(r"(?:(?:review|risk|pr|final|overall|current|cumulative|new)[ -])*tier(?: ?\([^()]*\))? ?"
+                           r"(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)|(?=%s))" % TIER_NAMES, re.I)
+TIER_SAYS_RE = re.compile(r"\btier(?: ?\([^()]*\))? ?(?:[^\w\s,.;'\u2019)/(-]|-(?!\w)|(?=%s)|,? ?(?:is|was|has|now|remains|stays|"
+                          r"raised|changed|updated|escalated|moved|upgraded|increased|goes|went|becomes|became|set|to)\b)"
+                          % TIER_NAMES, re.I)
+TIER_NAME_RE = re.compile(r"\b" + TIER_NAMES, re.I)
 TIER_LINE_HELP = ("give the PR description exactly one line that says only `Tier: routine`, `Tier: substantial` or "
                   "`Tier: high-stakes`, with any reason on another line")
 # The effort, and the models in order of preference, for each tier. Never the CLI's own default,
@@ -429,32 +435,60 @@ def read_pause(seconds):
     time.sleep(min(seconds, float(os.environ.get("AGENT_PR_REVIEW_LINK_POLL_SECONDS") or seconds)))
 
 
+def looks_like_tier_line(line):
+    """"label" for a line that starts as a tier line does, "prose" for one that says a tier elsewhere, or None."""
+    text = html.unescape(re.sub(r"</?[a-z][^<>]*>|[*_`~]+", "", line, flags=re.I))
+    text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())  # any kind of space
+    # A ticked box comes first, or its bracket would be taken for punctuation and leave "x]" behind.
+    if TIER_LABEL_RE.match(re.sub(r"^(?:\[x\]|[\W\d_])+", "", text, flags=re.I)):
+        return "label"
+    says = TIER_SAYS_RE.search(text)
+    return "prose" if says and TIER_NAME_RE.search(text, says.end()) else None
+
+
+def ends_hidden(lines):
+    """True when the text after LINES would be inside a code block or a comment."""
+    fence, comment = None, False
+    for line in lines:
+        if not comment:
+            mark = re.match(r"([ \t>]*)((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$", line)
+            if fence:
+                if mark and not mark.group(2) and mark.group(3).startswith(fence) and not mark.group(4).strip():
+                    fence = None
+                continue
+            if mark and not (mark.group(3)[0] == "`" and "`" in mark.group(4)):
+                fence = mark.group(3)
+                continue
+            line = re.sub(r"`[^`]*`", "", line)
+        opened, closed = line.rfind("<!--"), line.rfind("-->")
+        comment = opened > closed or comment and closed < 0
+    return bool(fence or comment)
+
+
 def pr_body_tier(body):
     """(tier, problem): the tier the PR description states and None, or None and why it states none.
 
     Exactly one line may state it, in the form TIER_LINE_RE gives. Nothing is worked out from any other
     wording, and a second line that looks like a tier line is a problem even when both agree: people word
-    this in too many ways to read them all safely. Lines in comments, quotes and code blocks count as
-    tier lines too, since telling whether GitHub shows them is guesswork of the same kind."""
-    lines, found = (body or "").splitlines(), []
-    for index, line in enumerate(lines):
-        text = re.sub(r"</?[a-z][^<>]*>|[*_`~]+", "", line, flags=re.I)
-        if TIER_LIKE_RE.match(re.sub(r"^(?:[\W\d_]|\[x\])+", "", text, flags=re.I)):
-            found.append((index, line))
+    this in too many ways to read them all safely. Lines in comments, quotes and code blocks count too.
+    Prose is let through beside a high-stakes line only: nothing is above that, so it cannot raise it."""
+    lines = (body or "").splitlines()
+    kinds = [(index, looks_like_tier_line(line)) for index, line in enumerate(lines)]
+    found = [index for index, kind in kinds if kind]
+    labels = [index for index, kind in kinds if kind == "label"]
+    stated = TIER_LINE_RE.match(re.sub(r"[*_`]+", "", lines[labels[0]])) if len(labels) == 1 else None
+    if stated and stated.group(1).lower() == "high-stakes":
+        found = labels
     if not found:
         return None, "it has no tier line"
     if len(found) > 1:
-        return None, "it has %d lines that look like a tier line: %s" % (
-            len(found), "; ".join(json.dumps(one_line(line, 80)) for _, line in found[:3]))
-    (index, line), = found
-    match = TIER_LINE_RE.match(re.sub(r"[*_`]+", "", line))
-    if not match:
-        return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(line, 120))
-    before = "\n".join(lines[:index])
-    fences = re.findall(r"(?m)^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)*(?:`{3,}[^`\n]*$|~{3,})", before)
-    if before.rfind("<!--") > before.rfind("-->") or len(fences) % 2:
-        return None, "its tier line seems to be inside a comment or a code block"
-    return match.group(1).lower(), None
+        return None, "it has %d lines that look like a tier line, so remove or reword all but one: %s" % (
+            len(found), "; ".join(json.dumps(one_line(lines[index], 80)) for index in found[:3]))
+    if not stated:
+        return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(lines[found[0]], 120))
+    if ends_hidden(lines[:found[0]]):
+        return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
+    return stated.group(1).lower(), None
 
 
 def lookup_pr(url):
