@@ -1400,7 +1400,7 @@ if args[:1] == ["sandbox"]:
     print(cfg.get("sandbox", "closed"))
     sys.exit(0)
 prompt = sys.stdin.read()
-(root / "cwd.txt").write_text(json.dumps({{"cwd": os.getcwd(), "files": sorted(os.listdir(".")), "git": {{
+(root / "cwd.txt").write_text(json.dumps({{"cwd": os.getcwd(), "files": sorted(os.listdir(".")), "guidance": pathlib.Path("AGENTS.md").read_text(), "git": {{
     k: v for k, v in os.environ.items() if k.startswith("GIT_")}}}}))
 (root / "prompt.txt").write_text(prompt)
 (root / "codex.pid.tmp").write_text(str(os.getpid()))
@@ -1516,6 +1516,12 @@ class CodexHeadlessTests(unittest.TestCase):
     def forget(self):
         """Let the same head be reviewed again, as a new PR would be."""
         os.unlink(os.path.join(self.state, "codex-pr--github.com--acme--widgets--pr7.json"))
+
+    def let_the_post_settle(self):
+        """As if the last post, whose outcome is unknown, was sent long ago."""
+        for name in os.listdir(self.jobs):
+            if re.search(r"-[0-9a-f]{8}\.json$", name):
+                self.edit_record(os.path.join(self.jobs, name), post_started="2026-01-01T00:00:00Z")
 
     def read_pid(self, name):
         try:
@@ -1634,8 +1640,9 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertIn('default_permissions="reviewer"', configs)
         (files,) = [c.split("=", 1)[1] for c in configs if c.startswith("permissions.")]
         rules = dict(re.findall(r'"([^"]+)"="(\w+)"', files))
-        git_dir, context = os.path.realpath(os.path.join(self.checkout, ".git")), os.path.realpath(done["log"][:-4] + ".context")
-        self.assertEqual((rules.pop(":minimal"), rules.pop(git_dir), rules.pop(context), rules.pop(os.path.realpath("/tmp"))),
+        objects, context = os.path.realpath(os.path.join(self.checkout, ".git/objects")), os.path.realpath(done["log"][:-4] + ".context")
+        git_dir = os.path.join(context, "repository.git")
+        self.assertEqual((rules.pop(":minimal"), rules.pop(objects), rules.pop(context), rules.pop(os.path.realpath("/tmp"))),
                          ("read", "read", "read", "deny"))
         for path in rules:
             self.assertRegex(path, r"^(/opt/homebrew|/usr/local|/home/linuxbrew/\.linuxbrew|/Library/Developer|/Applications/Xcode)")
@@ -1643,7 +1650,7 @@ class CodexHeadlessTests(unittest.TestCase):
             where = json.load(f)
         self.assertEqual((os.path.realpath(where["cwd"]), args[args.index("-C") + 1]),
                          (os.path.join(context, "work"), done["log"][:-4] + ".context/work"))
-        self.assertEqual(where["files"], ["AGENTS.md"])
+        self.assertEqual((where["files"], where["guidance"]), (["AGENTS.md"], "Base guidance.\n"))  # not the PR's own
         self.assertEqual(where["git"], {"GIT_DIR": git_dir, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                                         "GIT_OPTIONAL_LOCKS": "0"})
         (probe,) = self.codex_calls("sandbox")  # tried first, on a file it must not reach
@@ -1914,6 +1921,7 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.edit_record(pointer, job=record[:-len(".json")])
                 self.write("reviews.json", "[]")
                 self.configure({"meanwhile": meanwhile})
+                self.let_the_post_settle()
                 self.start()
                 done = self.wait(code)
                 self.assertEqual(done["result"], result)
@@ -1988,6 +1996,7 @@ class CodexHeadlessTests(unittest.TestCase):
                      "> ```\n> a\n\nb", "    ```\nx\n    ```", "1. ```\nx", "~~~\na\n```", "- ```\n> x\n  ```", "```\ra"):
             run = "````" if "```" in text else "```" if "~~~" in text else ""
             self.assertEqual(helper.safe_markdown(text), "%stext\n%s\n%s" % (run, text, run))
+        self.assertEqual(helper.safe_markdown("```suggestion\n@x\n```"), "```text\n@\u200bx\n```")
         z = "\u200b"
         self.assertEqual(helper.safe_markdown("<?php <details> </b> <!-- x --> `@who` &#64;who &commat;who a@b.c &amp;"),
                          ("<Z?php <Zdetails> <Z/b> <Z!-- x --> `@Zwho` &Z#64;who &Zcommat;who a@b.c &amp;").replace("Z", z))
@@ -2002,12 +2011,14 @@ class CodexHeadlessTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": "/root"}):
             self.assertEqual(helper.safe_markdown("in /root/x"), "in /root/x")
 
+    @mock.patch.dict(os.environ, {"SOME_SERVICE_TOKEN": "from-the-environment", "SHORT_KEY": "sho"})
     def test_credentials_are_found_wherever_they_are(self):
         helper = self.load_helper()
         key = "-----BEGIN PRIVATE KEY-----%s" + "Ab1+" * 12
         with mock.patch.object(helper, "run_quiet", return_value="live-token"):
             for text in ("\tghp_" + "a1" * 18, "\rghp_" + "a1" * 18, "ghp\\_" + "a1" * 18, "\\nghp_" + "a1" * 18,
-                         "ghp&#95;" + "a1" * 18, "ghp&#x5f;" + "a1" * 18, "live\\-token", key % "\\n", key % "\n> ", "KEY_ghp_" + "a1" * 18, key % "\r\n", key % "\n", "live-token",
+                         "ghp&#95;" + "a1" * 18, "ghp&#x5f;" + "a1" * 18, "live\\-token", key % "\\n", key % "\\\\n", "from-the-environment", key % "\n> ", "KEY_ghp_" + "a1" * 18, "xghp_" + "a1" * 18,
+                         "Authorization: Basic " + "Ab1" * 8, "https://user:" + "a1" * 10 + "@example.invalid", key % "\r\n", key % "\n", "live-token",
                          "npm_" + "a1" * 18, "dop_v1_" + "a1" * 32, "lin_api_" + "a1" * 20, "ASIA" + "A1" * 8):
                 for review in ({"summary": text, "findings": []},
                                {"summary": "s", "findings": [{"title": "t", "body": text, "path": None}]},
@@ -2172,6 +2183,55 @@ class CodexHeadlessTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(json.loads(self.run_codex("--status", "--json").stdout.decode())["status"], "interrupted")
 
+    def test_the_borrowed_repository_has_history_and_no_settings(self):
+        helper = self.load_helper()
+        clone, tree = os.path.join(self.root, "clone"), os.path.join(self.root, "tree")
+        self.git("clone", "-q", "--shared", self.checkout, clone)
+        self.git("config", "remote.origin.url", "https://u:SECRETVALUE@example.invalid/x", folder=clone)
+        self.git("worktree", "add", "-q", "--detach", tree, folder=clone)
+        for folder in (clone, tree):
+            context = tempfile.mkdtemp(dir=self.root)
+            git_dir, stores = helper.borrowed_repository(folder, context, self.head)
+            self.assertEqual(stores, [os.path.realpath(os.path.join(at, ".git/objects")) for at in (clone, self.checkout)])
+            env = dict(os.environ, GIT_DIR=git_dir)
+            show = lambda *args: subprocess.check_output(["git"] + list(args), cwd=context, env=env).decode().strip()
+            self.assertEqual(show("rev-parse", "HEAD"), self.head)
+            self.assertEqual(show("log", "--format=%H"), self.head + "\n" + self.base)
+            self.assertIn("line 10 changed", show("diff", "%s...%s" % (self.base, self.head)))
+            self.assertNotIn("SECRETVALUE", show("config", "--list"))
+
+    def test_a_checkout_without_the_history_is_refused(self):
+        shallow = os.path.join(self.root, "shallow")
+        self.git("clone", "-q", "--depth", "1", "file://" + self.checkout, shallow)
+        self.git("fetch", "-q", "--depth", "1", "origin", self.base, folder=shallow)
+        self.start("--folder", shallow, folder=False)
+        self.assertIn("cannot show the PR's changes", self.wait(4)["failure_note"])
+        self.assertEqual(self.codex_calls("exec"), [])
+
+    def test_a_closed_pr_gets_no_review(self):
+        self.configure({"meanwhile": {"pr-state": "MERGED"}})
+        self.start()
+        self.assertIn("merged now", self.wait(7)["failure_note"])
+        self.assertEqual(self.posts(), [])
+
+    def test_a_failed_repeat_is_not_reported_as_the_earlier_review(self):
+        self.start()
+        self.wait(0)
+        self.configure({"model": "gpt-other"})
+        self.start("--again")
+        self.assertEqual(self.wait(4)["result"], "wrong_model")
+
+    def test_a_head_that_comes_back_keeps_its_review(self):
+        self.start()
+        self.wait(0)
+        self.write("head", self.base)
+        self.write("base-sha", self.base)
+        self.start()
+        self.wait(0)
+        self.write("head", self.head)
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+        self.assertEqual(len(self.posts()), 2)
+
     def test_a_job_that_ps_cannot_name_counts_as_running(self):
         helper = self.load_helper()
         with mock.patch.multiple(helper, read_text=lambda path: str(os.getpid()), run_quiet=lambda *a, **k: None):
@@ -2182,7 +2242,7 @@ class CodexHeadlessTests(unittest.TestCase):
         order = []
         job = {"url": "u", "host": "h", "owner": "o", "repo": "r", "number": 1, "expected_head_sha": self.head,
                "tier": "routine", "unconfirmed": [{"review_marker": "m", "expected_head_sha": self.head}]}
-        pr = {"head_sha": self.head, "tier": None, "tier_unclear": None, "base_ref": "main", "base_sha": ""}
+        pr = {"head_sha": self.head, "tier": None, "tier_unclear": None, "base_ref": "main", "base_sha": "", "state": "OPEN"}
         with mock.patch.multiple(helper, list_github_reviews=lambda *a: order.append("list") or [],
                                  lookup_pr=lambda url: order.append("pr") or pr):
             self.assertIsNone(helper.not_postable(job))
@@ -2194,6 +2254,7 @@ class CodexHeadlessTests(unittest.TestCase):
             self.write("gh.post", "vanish")
             self.start()
             last = self.wait(7)
+            self.let_the_post_settle()
         self.write("reviews.json", json.dumps([
             {"body": post["body"], "commit_id": post["commit_id"], "state": "COMMENTED", "submitted_at": "x",
              "html_url": "u"} for post in self.posts()]))  # both turn up after all
@@ -2313,6 +2374,9 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier: routine or high-stakes\n\nTier: routine", None),
                 ("Tier: substantial (now high-stakes)\n\nTier: high-stakes", "high-stakes"),
                 ("Tier: high-stakes / authentication", "high-stakes"), ("Tier: routine / docs", "routine"),
+                ("Tier: routine / TBD", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
+                ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
+                ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
                 ("Tier: routine \u2192 TBD", None), ("Tier: routine -> ?", None), ("Tier: routine, then more", "routine"),
                 ("Tier: routine \u2192 high\u2013stakes", None), ("Tier: high\u2013stakes", "high-stakes"),
                 ("Tier: substantial until login changes", None), ("Tier: routine - docs only", "routine"),
@@ -2416,6 +2480,8 @@ class CodexHeadlessTests(unittest.TestCase):
         self.write("reviews-failures", "3")
         self.assertIn(b"cannot be read", self.run_codex().stderr)
         self.assertEqual(len(self.codex_calls("exec")), 1)
+        self.assertIn(b"may still arrive", self.run_codex("--tier", "high-stakes").stderr)
+        self.let_the_post_settle()
         # It ran on a lesser model, so it does not stand in for a high-stakes review.
         self.start("--tier", "high-stakes")
         self.wait(0)

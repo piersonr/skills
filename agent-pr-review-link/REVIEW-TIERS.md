@@ -178,7 +178,9 @@ A cross-lineage review is published as the reviewer's own words, by one of two r
   blocks are not cleanly closed as written, writes the user's home directory as `~`, and cuts text too long for
   GitHub. A review that holds a credential is not posted at all. It
   labels the review with the reviewer's lineage, model, effort and reviewed head, says
-  that it did the posting, and posts only while that head is live.
+  that it did the posting, and posts only while that head is live. After the target branch gains commits, it still
+  counts the review if the PR branches from the same commit, because the PR's diff is
+  then unchanged.
 
 Never have the authoring session post another lineage's findings as a review, edit
 them, or post a review the launcher saved but did not publish. Starting the launcher
@@ -201,9 +203,10 @@ exists, request the review through the reviewing lineage's own CLI:
   run from the PR's checkout, starts a headless Codex review in the background
   on the user's ChatGPT login, never an API key. Codex reviews the exact head
   resolved at launch, with nothing writable, no network and no GitHub token; the
-  launcher posts the review. Codex can read the repository's git data, the PR context
-  saved for it and system files, but not the checkout's working files or the rest of
-  the user's home. The launcher also refuses to post text that holds a credential in
+  launcher posts the review. Codex can read the repository's stored history, the PR
+  context saved for it and system files, but not the checkout's working files or git
+  settings, or the rest of the user's home. macOS still lets it see other running
+  programs' environment variables. The launcher also refuses to post text that holds a credential in
   a known format; one in the repository's history in any other format would not be
   recognized.
   The tier, from the PR description or `--tier`, whichever is higher, sets the

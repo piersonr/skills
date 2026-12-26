@@ -11,11 +11,13 @@ The default starts a background job that runs `codex exec` and returns at once,
 printing the job's log, PID, and status command. The reviewer reviews the head
 resolved from the PR when the job starts. It works in Codex's sandbox with
 nothing writable, no network, no GitHub token, and no way to post. It can read
-the system's own files, the repository's git data, and a folder the helper makes
-for it, which holds the PR's description, commits, comments, earlier reviews and
+the system's own files, the repository's stored history, and a folder the helper
+makes for it, which holds the PR's description, commits, comments, earlier reviews and
 checks, and the AGENTS.md of the base commit. It cannot read the checkout's
-working files or anything else in the user's home, and the helper tests that
-before each review. The helper makes sure the checkout holds the head and base
+working files, its git settings, or anything else in the user's home, and the helper tests that
+before each review. The operating system still lets it see other programs'
+environment variables, so do not review a stranger's PR while a secret is exported
+in some session. The helper makes sure the checkout holds the head and base
 commits (fetching them if needed), and takes the review back as JSON.
 
 The helper then posts that review itself, as one COMMENT review with each
@@ -224,8 +226,8 @@ TIERS = ("routine", "substantial", "high-stakes")
 TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|=\u2013\u2014-]| is | remains ) ?(.*))?$", re.I)
 TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
 # "routine -> TBD" names no tier yet, whatever it says first.
-TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[^\w\s/.,;:()\[\]'\"|\u2013\u2014-]|[-\u2013\u2014]+>"
-                          r"|(?:or|to|then|until|unless|pending|tbd|if|was)\b)", re.I)
+TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21ff\u2794-\u27bf]|[-\u2013\u2014]+>"
+                          r"|(?:or|to|then|until|unless|if|was)\b)|\b(?:tbd|tbc|pending|undecided)\b", re.I)
 TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
 NOT_TIER_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
                          r"[ -](?:routine|substantial|high[- ]?stakes)\b", re.I)
@@ -256,10 +258,11 @@ TOOL_DIRS = tuple("%s/%s" % (root, name) for root in ("/opt/homebrew", "/usr/loc
 # Credentials in their issuers' own formats. A review that holds one is not posted: the repository
 # may hold one, and the page the review goes to may be public.
 CREDENTIAL_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[\w-]{20}|A[KS]IA[0-9A-Z]{16}\b"
-    r"|sk-[A-Za-z0-9_-]{32}|[sr]k_live_[A-Za-z0-9]{20}|xox[abeoprs]-[A-Za-z0-9-]{20}|AIza[\w-]{35}|npm_[A-Za-z0-9]{36}"
+    r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}"
+    r"|(?i:\bauthorization\b\W{1,4}(?:basic|bearer|token)\s+[\w.~+/=-]{20})|://[^\s/:@]*:[^\s/@]{16,}@"
+    r"|(?<![A-Za-z0-9])(?:A[KS]IA[0-9A-Z]{16}\b|sk-[A-Za-z0-9_-]{32}|[sr]k_live_[A-Za-z0-9]{20}|xox[abeoprs]-[A-Za-z0-9-]{20}"
     r"|do[opr]_v1_[a-f0-9]{64}|lin_(?:api|oauth)_[A-Za-z0-9]{32}|rt_[\w.-]{40}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10})"
-    r"|hooks\.slack\.com/(?:services|workflows)/\w+/\w+|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s>|+\"',-]*[A-Za-z0-9+/=]{40}")
+    r"|hooks\.slack\.com/(?:services|workflows)/\w+/\w+|-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s>|+\"',-]*[A-Za-z0-9+/=]{40}")
 SEVERITIES = ("P0", "P1", "P2", "P3")
 # What Codex must return. Every field is required, as strict output schemas demand.
 REVIEW_SCHEMA = {
@@ -430,9 +433,12 @@ def pr_body_tier(body):
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
-        mark = re.match(r"^\s*(```|~~~)", line)
-        if mark:
-            fence = mark.group(1) if fence is None else (None if fence == mark.group(1) else fence)
+        mark = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if mark and fence is None:
+            fence = mark.group(1)
+            continue
+        if mark and mark.group(1).startswith(fence or "") and not mark.group(2).strip():
+            fence = None
             continue
         if fence or line.lstrip().startswith(">"):
             continue
@@ -455,7 +461,7 @@ def pr_body_tier(body):
             continue
         values.append(value)
         match = TIER_VALUE_RE.match(value)
-        if match and not TIER_OPEN_RE.match(value):
+        if match and not TIER_OPEN_RE.search(value):
             named.append((match.group(1) or "high-stakes").lower())
         else:
             unread.append(value)
@@ -2012,20 +2018,35 @@ def codex_pr_args(binary, model, effort):
     return args, disabled
 
 
-def git_data_dir(folder):
-    """The checkout's git directory; a linked worktree's is the one it shares."""
-    path = run_quiet(["git", "rev-parse", "--git-common-dir"], cwd=folder)
-    if not path:
-        raise OperationError("could not find the git directory of %s. Nothing was reviewed" % folder)
-    return os.path.realpath(os.path.join(folder, path))
+def borrowed_repository(folder, context, head):
+    """(git directory made in CONTEXT, object folders it reads). It has the checkout's objects and HEAD, but
+    none of the checkout's settings, which may hold a login, nor its branches, stashes and logs."""
+    objects, shallow, form = (run_quiet(["git", "rev-parse"] + args, cwd=folder) for args in (
+        ["--git-path", "objects"], ["--git-path", "shallow"], ["--show-object-format"]))
+    git_dir = os.path.join(os.path.realpath(context), "repository.git")
+    if not objects or run_quiet(["git", "init", "--quiet", "--bare", "--template=", "--object-format=" + (form or "sha1"),
+                                 git_dir], cwd=context) is None:
+        raise OperationError("could not prepare the repository in %s for the reviewer. Nothing was reviewed" % folder)
+    stores = [os.path.realpath(os.path.join(folder, objects))]
+    for store in stores:  # a clone may itself borrow objects
+        for line in (read_text(os.path.join(store, "info", "alternates")) or "").splitlines():
+            path = os.path.realpath(os.path.join(store, line))
+            if line.strip() and not line.startswith("#") and path not in stores:
+                stores.append(path)
+    os.makedirs(os.path.join(git_dir, "objects", "info"), exist_ok=True)
+    files = {"objects/info/alternates": "".join(store + "\n" for store in stores), "HEAD": head + "\n",
+             "shallow": read_text(os.path.join(folder, shallow)) if shallow else None}
+    for name, text in files.items():
+        if text:
+            with open(os.path.join(git_dir, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+    return git_dir, stores
 
 
-def reviewer_sandbox_args(git_dir, context):
-    """Flags that let the reviewer read only the system's files, git's, the repository's git data, and
+def reviewer_sandbox_args(stores, context):
+    """Flags that let the reviewer read only the system's files, git's, the object folders STORES, and
     CONTEXT. Nothing is writable, and there is no network."""
-    readable = [git_dir, os.path.realpath(context)] + [path for path in TOOL_DIRS if os.path.isdir(path)]
-    readable += [line for line in (read_text(os.path.join(git_dir, "objects", "info", "alternates")) or "").splitlines()
-                 if os.path.isabs(line)]
+    readable = stores + [os.path.realpath(context)] + [path for path in TOOL_DIRS if os.path.isdir(path)]
     if sys.platform == "darwin":
         tools = run_quiet(["xcode-select", "-p"])  # /usr/bin/git only starts the one in there
         readable += [os.path.realpath(tools)] if tools else []
@@ -2217,7 +2238,7 @@ def parse_review(text, head):
 
 
 def holds_credential(review, host):
-    """True if REVIEW holds something in a known credential format, or the token gh is using now."""
+    """True if REVIEW holds something in a known credential format, gh's token, or a secret from this environment."""
     token = run_quiet(["gh", "auth", "token", "--hostname", gh_hostname(host)])
     if not token:
         raise OperationError("gh's token could not be read to make sure the review does not hold it, so the review "
@@ -2225,12 +2246,16 @@ def holds_credential(review, host):
     # The text itself, not its JSON, where an escaped tab would run into what follows it.
     parts = [review["summary"]] + [str(finding.get(key) or "") for finding in review["findings"]
                                    for key in ("title", "body", "path")]
-    return any(CREDENTIAL_RE.search(reading) or token in reading for part in parts for reading in readings(part))
+    # The sandbox does not hide other programs' environments, so check for what this one was given too.
+    known = [token] + [value for name, value in os.environ.items() if len(value) >= 12 and re.search(
+        r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_?KEY|PRIVATE_?KEY)$", name, re.I)]
+    return any(CREDENTIAL_RE.search(reading) or any(value in reading for value in known)
+               for part in parts for reading in readings(part))
 
 
 def readings(text):
     """TEXT as written, and as it reads once string escapes, HTML entities and Markdown's backslashes are resolved."""
-    plain = html.unescape(re.sub(r"\\[nrt]", " ", text))
+    plain = html.unescape(re.sub(r"\\+[nrt]", " ", text))
     return text, html.unescape(text), plain, re.sub(r"\\([^\w\s]|_)", r"\1", plain), re.sub(r"\\([^\w\s]|_)", r"\1", text)
 
 
@@ -2273,6 +2298,8 @@ def safe_markdown(text, limit=None):
     text = re.sub(r"\A(?:[ \t]*\n)+", "", text.rstrip())
     cut = limit is not None and len(text) > limit
     text = disarmed(text[:limit].rstrip() if cut else text)
+    # Applying one would write the invisible characters into the code, so it is shown, not offered.
+    text = re.sub(r"(?m)^(`{3,}|~{3,})[ \t]*suggestion\b", r"\1text", text)
     if not blocks_close(text):
         # An open code block would swallow what follows, so show the text as written, in a block that ends.
         run = "`" * max([3] + [len(ticks) + 1 for ticks in re.findall(r"`+", text)])
@@ -2378,7 +2405,7 @@ def not_postable(job):
                        "confirmed, and GitHub's review list could not be read to see whether it was posted, so this "
                        "one was not posted")
             return 4
-        late = late_review(job["unconfirmed"], reviews, job)
+        late = late_review(unconfirmed_runs(dict(job, post_started=None), job["expected_head_sha"], ""), reviews, job)
         if late:
             job.update(result="not_published", failure_note="an earlier review of this head did reach GitHub (%s), so "
                        "this one was not posted" % late[1]["url"])
@@ -2390,6 +2417,10 @@ def not_postable(job):
                    "review is still current, so it was not posted")
         return 4
     job["live_head_sha"] = pr["head_sha"]
+    if pr["state"] != "OPEN":
+        job.update(result="not_published", failure_note="the pull request is %s now, so the review was not posted"
+                   % pr["state"].lower())
+        return EXIT_NOT_PUBLISHED
     if pr["head_sha"] != job["expected_head_sha"]:
         job.update(result="head_moved", failure_note="the PR head moved to %s during the review, so it was not posted"
                    % pr["head_sha"])
@@ -2654,7 +2685,8 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
     if not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting") and (
             summary["result"] not in ("reviewed", "head_moved")):
         # GitHub may have accepted the review after all, so look again rather than leave this head stuck.
-        runs = unconfirmed_runs(job, summary["expected_head_sha"], prefix)
+        # When another review was asked for, an earlier one is not the answer.
+        runs = unconfirmed_runs(dict(job, unconfirmed=[]) if job.get("again") else job, summary["expected_head_sha"], prefix)
         reviews = list_github_reviews(host, owner, repo, number) if runs else []
         wanted = {"tier": job.get("tier")}
         late = late_review(runs, reviews, wanted)
@@ -2686,7 +2718,7 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
             if base_problem(job, pr) and job.get("unconfirmed"):
                 # The PR may have gone back to a target that an earlier review of this head covers.
                 reviews = list_github_reviews(host, owner, repo, number)
-                late = late_review(job["unconfirmed"], reviews, dict(pr, tier=higher_tier(job.get("tier"), pr["tier"])))
+                late = late_review(unconfirmed_runs(job, summary["expected_head_sha"], prefix), reviews, dict(pr, tier=higher_tier(job.get("tier"), pr["tier"])))
                 if late:
                     job = adopt(late)
             summary.update(live_head_sha=pr["head_sha"], pr_state=pr["state"])
@@ -2749,7 +2781,7 @@ def may_have_posted(job):
 
 
 def unconfirmed_runs(job, head, prefix):
-    """The job at PREFIX, and earlier runs it follows, that posted a review of HEAD or may have. Whether
+    """The job at PREFIX, and earlier runs it follows, that posted a review of HEAD (or of any, if None) or may have. Whether
     one counts is for GitHub's review list to say, so a run that was confirmed once is looked up like the rest."""
     runs = list(job.get("unconfirmed") or [])
     if may_have_posted(job):
@@ -2758,7 +2790,7 @@ def unconfirmed_runs(job, head, prefix):
         if job.get("posted_by") is None:
             run["tier"] = None  # nothing checked its model before it was posted
         runs.append(run)
-    return [run for run in runs if run.get("expected_head_sha") == head]
+    return [run for run in runs if head in (None, run.get("expected_head_sha"))]
 
 
 def late_review(runs, reviews, wanted):
@@ -2840,9 +2872,9 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         refuse_if_published_late(host, owner, repo, number, earlier, pr, existing["tier"])
     if existing:
         last = read_job(pointer["job"])
-        if last.get("post_started") and not last.get("finished_at") and (
+        if last.get("post_started") and last.get("result") != "reviewed" and (
                 seconds_since(last["post_started"]) < PR_POST_SETTLE_SECONDS):
-            raise OperationError("the last review job was interrupted while it was posting, and its review may still arrive; "
+            raise OperationError("the last review job never learned whether its review was posted, and it may still arrive; "
                                  "start again in %d minutes" % (PR_POST_SETTLE_SECONDS // 60))
     check_gh_login(host)  # fail now, not after the review is written
     title = clean_title(title_override) if title_override is not None else pr["title"]
@@ -2870,7 +2902,7 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         "tier_unclear": pr["tier_unclear"],  # what the caller could already see when they chose the tier
         "posted_by": "agent-pr-review-link",
         "review_marker": review_marker(run_id, pr["head_sha"]),
-        "unconfirmed": earlier,
+        "unconfirmed": unconfirmed_runs(read_job(pointer["job"]), None, pointer["job"]) if existing else [],
         "again": again,
         "requested_at": utc_now(),
         "result": "starting",
@@ -3005,8 +3037,9 @@ def codex_review_and_post(job, prefix, context):
     job.update(disabled_features=disabled, requested_model=model, base_ref=base_ref, base_sha=base, merge_base=merge_base,
                context_missing=missing,
                codex_version=run_quiet([binary, "--version"], env=codex_pr_env()))
-    git_dir, work = git_data_dir(job["folder"]), os.path.join(context, "work")
-    env, sandbox = codex_pr_env(git_dir), reviewer_sandbox_args(git_dir, context)
+    work = os.path.join(context, "work")
+    git_dir, stores = borrowed_repository(job["folder"], context, expected)
+    env, sandbox = codex_pr_env(git_dir), reviewer_sandbox_args(stores, context)
     check_reviewer_sandbox(binary, sandbox, work, env, expected, prefix + ".json")
     result_path = prefix + ".result.json"
     prompt = build_headless_prompt(job, base, context, missing)

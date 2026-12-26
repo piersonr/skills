@@ -36,9 +36,10 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      (with the result and the review URL) or `interrupted`.
      The reviewer runs `codex exec` on the ChatGPT login. It never uses an API
      key, and it never runs in CI. It can write nothing, and it has no network and
-     no GitHub token. It can read the repository's git data, the PR context the
-     helper saves for it, and system files, but not the checkout's working files
-     or the rest of your home. The helper tests that before each review, and
+     no GitHub token. It can read the repository's stored history, the PR context
+     the helper saves for it, and system files, but not the checkout's working files
+     or git settings, or the rest of your home. macOS still lets it see other running
+     programs' environment variables. The helper tests that before each review, and
      refuses to post a review that holds a credential in a known format. The
      reviewer follows the base commit's `AGENTS.md`, reviews the head resolved
      when the job started, and returns its findings. The helper then posts them as one COMMENT
@@ -80,7 +81,7 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      change, so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line became
      unclear, after the review started), or `verification_unavailable` (GitHub
      could not be read; the note says whether the review was sent). Also a refused start: a lower-tier review of this
-     head is still running, a killed job's review may still arrive, or an earlier
+     head is still running, a review whose post was never confirmed may still arrive, or an earlier
      review did reach GitHub, in which case `--status` now counts it.
 
    If a finished review was not posted, or could not be confirmed on GitHub, the
@@ -91,6 +92,7 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    means it was checked for credentials. Otherwise do not open, quote or summarize
    it: tell the user which file holds it.
 
+   The log holds Codex's raw output, which is not checked for credentials.
    The job's log ends with `exit=<code>`, unless the job was killed.
 
 Pass the full PR URL exactly as GitHub returned it; it is the only source of
