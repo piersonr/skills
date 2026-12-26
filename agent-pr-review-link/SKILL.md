@@ -52,10 +52,11 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      for another.
      The tier sets the model: GPT-6.1 Terra at medium effort for routine, GPT-6.2
      Sol at high effort for substantial (GPT-6.1 Sol on an older Codex CLI), and
-     GPT-6.3 Astra at high effort for high-stakes. The job reads the tier from the PR description's `Tier:` line, or from
-     `--tier routine|substantial|high-stakes`, and uses the higher. Pass
-     `--tier` whenever you know it. The job refuses to start if it finds no clear tier,
-     or if no installed Codex CLI supports the tier's model.
+     GPT-6.3 Astra at high effort for high-stakes. The job reads it from the PR
+     description, which must have exactly one [standard tier line](REVIEW-TIERS.md#the-tier-line),
+     such as `Tier: high-stakes`, with the reason on another line. It refuses to start on
+     anything else, or if no installed Codex CLI supports the tier's model.
+     `--tier routine|substantial|high-stakes` can raise that tier. It cannot lower it or replace the line.
      `--interactive` (formerly `--open`, which still works) is the opt-out. It
      opens the Codex app with the request typed in, and nothing is sent until the
      user presses Enter.
@@ -66,8 +67,8 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    `base_changed` after a retarget. A process exit or transcript is not evidence.
    A stale head needs a delta or full re-review, per the tiers.
 5. Report a helper failure without implying the PR failed. Exit codes:
-   - 2: a usage error, including no review tier found in the PR description; pass
-     `--tier`.
+   - 2: a usage error, including a PR description without exactly one standard
+     tier line. Fix the description, if the PR is this task's to edit, and start again.
    - 3: the app could not be opened, and the output still carries the link.
    - 5: Codex is not logged in with ChatGPT.
    - 6: the head moved, the PR was retargeted to another branch, or it now
@@ -80,8 +81,8 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      session record does not show the required model and effort, so nothing was
      posted), `credential_found` (the review holds what looks like a credential,
      so nothing was posted), `incomplete_review` (Codex could not review the whole
-     change, so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line became
-     unclear, after the review started), or `verification_unavailable` (GitHub
+     change, so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line stopped being
+     clear, after the review started), or `verification_unavailable` (GitHub
      could not be read; the note says whether the review was sent). Also a refused start: a lower-tier review of this
      head is still running, a review whose post was never confirmed may still arrive, or an earlier
      review did reach GitHub, in which case `--status` now counts it.
