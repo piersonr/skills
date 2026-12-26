@@ -232,17 +232,14 @@ PR_CODEX_DISABLED_FEATURES = QA_CODEX_DISABLED_FEATURES + (
     "multi_agent_v2", "plugin_sharing", "skill_mcp_dependency_install", "tool_suggest")
 TIERS = ("routine", "substantial", "high-stakes")
 # The one line that states a PR's tier. The words in brackets are the ones a PR template may carry.
-TIER_LINE_RE = re.compile(r"^ {0,3}(?:[-+] +)?tier(?: \(routine / substantial / high-stakes\))?: *"
-                          r"(routine|substantial|high-stakes)\.? *$", re.I | re.A)
-# Any other line that looks like it states one is never interpreted: it stops the review until it is fixed.
-# Either it starts with a tier label, or it says somewhere that the tier is, or became, one of the three.
-TIER_NAMES = r"(?:routine|substantial|high.?stakes|tbd|tbc|undecided|pending)\b"
-TIER_LABEL_RE = re.compile(r"(?:(?:review|risk|pr|final|overall|current|cumulative|new)[ -])*tier(?: ?\([^()]*\))? ?"
-                           r"(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)|(?=%s))" % TIER_NAMES, re.I)
-TIER_SAYS_RE = re.compile(r"\btier(?: ?\([^()]*\))? ?(?:[^\w\s,.;'\u2019)/(-]|-(?!\w)|(?=%s)|,? ?(?:is|was|has|now|remains|stays|"
-                          r"raised|changed|updated|escalated|moved|upgraded|increased|goes|went|becomes|became|set|to)\b)"
-                          % TIER_NAMES, re.I)
-TIER_NAME_RE = re.compile(r"\b" + TIER_NAMES, re.I)
+TIER_LINE_RE = re.compile(r"^ {0,3}(?:[-+*] +)?M*tierM*(?: \(routine / substantial / high-stakes\)M*)?:[*_` ]*"
+                          r"(routine|substantial|high-stakes)M*(?:\.M*)? *$".replace("M", "[*_`]"), re.I | re.A)
+# A line that starts as a tier line does. A second one, or one in another form, stops the review until it is fixed.
+TIER_LABEL_RE = re.compile(r"(?:(?:review|risk)[ -])?tier(?: ?\([^()]*\))? ?(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)"
+                           r"|(?=(?:routine|substantial|high.?stakes|tbd)\b))", re.I)
+# What may say that the tier is really higher than each of these. Nothing is above high-stakes.
+TIER_ABOVE_RE = {"routine": re.compile(r"\b(?:substantial|high.?stakes|tbd|undecided)\b", re.I),
+                 "substantial": re.compile(r"\b(?:high.?stakes|tbd|undecided)\b", re.I)}
 TIER_LINE_HELP = ("give the PR description exactly one line that says only `Tier: routine`, `Tier: substantial` or "
                   "`Tier: high-stakes`, with any reason on another line")
 # The effort, and the models in order of preference, for each tier. Never the CLI's own default,
@@ -435,15 +432,14 @@ def read_pause(seconds):
     time.sleep(min(seconds, float(os.environ.get("AGENT_PR_REVIEW_LINK_POLL_SECONDS") or seconds)))
 
 
-def looks_like_tier_line(line):
-    """"label" for a line that starts as a tier line does, "prose" for one that says a tier elsewhere, or None."""
-    text = html.unescape(re.sub(r"</?[a-z][^<>]*>|[*_`~]+", "", line, flags=re.I))
-    text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())  # any kind of space
+def plain_text(line):
+    """LINE without its Markdown marks, HTML tags, invisible characters or unusual spaces."""
+    line = re.sub(r"<!--(?:(?!<!--).)*?-->", "", line)  # a PR template's note, which GitHub does not show
+    text = re.sub(r"</?[a-z][^<>]*>|[*_`~]+", "", line, flags=re.I)
+    text = re.sub(r"&#?\w{1,10};", lambda match: html.unescape(match.group()), text)  # it fails on a very long number
+    text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
     # A ticked box comes first, or its bracket would be taken for punctuation and leave "x]" behind.
-    if TIER_LABEL_RE.match(re.sub(r"^(?:\[x\]|[\W\d_])+", "", text, flags=re.I)):
-        return "label"
-    says = TIER_SAYS_RE.search(text)
-    return "prose" if says and TIER_NAME_RE.search(text, says.end()) else None
+    return re.sub(r"^(?:\[x\]|[\W\d_])+", "", text, flags=re.I)
 
 
 def ends_hidden(lines):
@@ -452,12 +448,16 @@ def ends_hidden(lines):
     for line in lines:
         if not comment:
             mark = re.match(r"([ \t>]*)((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$", line)
+            if mark:
+                # A block ends only at the quote depth it began at, and no more than three spaces further in.
+                quotes, column = mark.group(1).count(">"), len(mark.group(1).split(">")[-1] + mark.group(2))
             if fence:
-                if mark and not mark.group(2) and mark.group(3).startswith(fence) and not mark.group(4).strip():
+                if mark and not mark.group(2) and not mark.group(4).strip() and (
+                        mark.group(3).startswith(fence[0]) and quotes == fence[1] and column <= fence[2] + 3):
                     fence = None
                 continue
             if mark and not (mark.group(3)[0] == "`" and "`" in mark.group(4)):
-                fence = mark.group(3)
+                fence = mark.group(3), quotes, column
                 continue
             line = re.sub(r"`[^`]*`", "", line)
         opened, closed = line.rfind("<!--"), line.rfind("-->")
@@ -469,26 +469,31 @@ def pr_body_tier(body):
     """(tier, problem): the tier the PR description states and None, or None and why it states none.
 
     Exactly one line may state it, in the form TIER_LINE_RE gives. Nothing is worked out from any other
-    wording, and a second line that looks like a tier line is a problem even when both agree: people word
-    this in too many ways to read them all safely. Lines in comments, quotes and code blocks count too.
-    Prose is let through beside a high-stakes line only: nothing is above that, so it cannot raise it."""
-    lines = (body or "").splitlines()
-    kinds = [(index, looks_like_tier_line(line)) for index, line in enumerate(lines)]
-    found = [index for index, kind in kinds if kind]
-    labels = [index for index, kind in kinds if kind == "label"]
-    stated = TIER_LINE_RE.match(re.sub(r"[*_`]+", "", lines[labels[0]])) if len(labels) == 1 else None
-    if stated and stated.group(1).lower() == "high-stakes":
-        found = labels
-    if not found:
+    wording: people word this in too many ways to read them all safely. So a second line that starts like
+    one is a problem even when both agree, and so is the word "tier" on the same line as a higher tier's
+    name, or on the line of text before it. Quotes, code blocks and longer comments count too."""
+    lines = [(index, line, plain_text(line)) for index, line in enumerate((body or "").splitlines())]
+    lines = [entry for entry in lines if entry[2]]
+    labels = [entry for entry in lines if TIER_LABEL_RE.match(entry[2])]
+    if not labels:
         return None, "it has no tier line"
-    if len(found) > 1:
+    if len(labels) > 1:
         return None, "it has %d lines that look like a tier line, so remove or reword all but one: %s" % (
-            len(found), "; ".join(json.dumps(one_line(lines[index], 80)) for index in found[:3]))
+            len(labels), "; ".join(json.dumps(one_line(line, 80)) for _, line, _ in labels[:3]))
+    index, line, _ = labels[0]
+    stated = TIER_LINE_RE.match(line)
     if not stated:
-        return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(lines[found[0]], 120))
-    if ends_hidden(lines[:found[0]]):
+        return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(line, 120))
+    if ends_hidden((body or "").splitlines()[:index]):
         return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
-    return stated.group(1).lower(), None
+    tier = stated.group(1).lower()
+    others = [entry for entry in lines if entry[0] != index]
+    for (_, line, text), (_, _, following) in zip(others, others[1:] + [(0, "", "")]):
+        word = re.search(r"\btiers?\b", text, re.I)
+        if word and tier in TIER_ABOVE_RE and TIER_ABOVE_RE[tier].search(text + " " + following):
+            return None, ("it says %s, but another line mentions a tier together with a higher one, so correct the tier "
+                          "line or reword the other: %s" % (tier, json.dumps(one_line(line, 120))))
+    return tier, None
 
 
 def lookup_pr(url):

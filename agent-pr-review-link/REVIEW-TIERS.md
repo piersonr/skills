@@ -28,11 +28,13 @@ Tier: high-stakes
 ```
 
 The value is `routine`, `substantial`, or `high-stakes`. A `-`, `*`, or `+` bullet, bold or code
-marks, a final period, and a template's `Tier (routine / substantial / high-stakes):` label are fine. Put
-the reason on another line, such as `Reason: ...`. When the tier changes, edit this line rather than adding a second
-one. `agent-pr-review-link codex` interprets no other wording, and refuses to start without this
-line or with a second one that looks like it. Below high-stakes, that includes a sentence such as
-"the tier is now high-stakes".
+marks, a final period, and a template's `Tier (routine / substantial / high-stakes):` label are
+fine. Put the reason on another line, such as `Reason: ...`. When the tier changes, edit this line
+rather than adding a second one.
+
+`agent-pr-review-link codex` interprets no other wording. It refuses to start without this line, or
+with a second one that looks like it. If the line says less than high-stakes, it also refuses when
+the word "tier" appears with the name of a higher tier, on the same line or the one before it.
 
 ## What each tier requires
 
