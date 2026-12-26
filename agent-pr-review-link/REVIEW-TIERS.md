@@ -203,8 +203,8 @@ exists, request the review through the reviewing lineage's own CLI:
   run from the PR's checkout, starts a headless Codex review in the background
   on the user's ChatGPT login, never an API key. Codex reviews the exact head
   resolved at launch, with nothing writable, no network and no GitHub token; the
-  launcher posts the review. Codex can read the repository's stored history, the PR
-  context saved for it and system files, but not the checkout's working files or git
+  launcher posts the review. Codex can read everything the repository has stored
+  (stashed and unpushed work too), the PR context saved for it and system files, but not the checkout's working files or git
   settings, or the rest of the user's home. macOS still lets it see other running
   programs' environment variables. The launcher also refuses to post text that holds a credential in
   a known format; one in the repository's history in any other format would not be

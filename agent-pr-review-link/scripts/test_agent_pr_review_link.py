@@ -2024,7 +2024,7 @@ class CodexHeadlessTests(unittest.TestCase):
                                {"summary": "s", "findings": [{"title": "t", "body": text, "path": None}]},
                                {"summary": "s", "findings": [{"title": "t", "body": "b", "path": text}]}):
                     self.assertTrue(helper.holds_credential(review, "github.com"), repr(text))
-            self.assertFalse(helper.holds_credential({"summary": "task-" + "a" * 40 + " ghp_short", "findings": []}, "github.com"))
+            self.assertFalse(helper.holds_credential({"summary": "task-" + "a" * 40 + " ghp_short; authorization, token refresh/rotation/revocation", "findings": []}, "github.com"))
         with mock.patch.object(helper, "run_quiet", return_value=None):
             self.assertRaises(helper.OperationError, helper.holds_credential, {"summary": "s", "findings": []}, "github.com")
 
@@ -2220,17 +2220,23 @@ class CodexHeadlessTests(unittest.TestCase):
         self.configure({"model": "gpt-other"})
         self.start("--again")
         self.assertEqual(self.wait(4)["result"], "wrong_model")
+        self.assertIn(b"it still counts, though --status shows the failed --again run", self.run_codex().stderr)
 
     def test_a_head_that_comes_back_keeps_its_review(self):
         self.start()
-        self.wait(0)
-        self.write("head", self.base)
-        self.write("base-sha", self.base)
-        self.start()
-        self.wait(0)
-        self.write("head", self.head)
-        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
-        self.assertEqual(len(self.posts()), 2)
+        first = self.wait(0)
+        for post, code in (("ok", 0), ("403", 7)):  # whatever became of the head in between
+            self.write("gh.post", post)
+            self.write("head", self.base)
+            self.start(*([] if post == "ok" else ["--again"]))
+            self.wait(code)
+            if code:  # it was asked for by name, so only its own outcome counts
+                break
+            self.write("head", self.head)
+            self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+            done = self.wait(0)
+            self.assertEqual((done["run_id"], done["expected_head_sha"], done["live_head_sha"]),
+                             (first["run_id"], self.head, self.head))
 
     def test_a_job_that_ps_cannot_name_counts_as_running(self):
         helper = self.load_helper()
@@ -2374,7 +2380,10 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier: routine or high-stakes\n\nTier: routine", None),
                 ("Tier: substantial (now high-stakes)\n\nTier: high-stakes", "high-stakes"),
                 ("Tier: high-stakes / authentication", "high-stakes"), ("Tier: routine / docs", "routine"),
-                ("Tier: routine / TBD", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
+                ("Tier: routine / TBD", None), ("Tier: high-stakes (CI pending)", "high-stakes"),
+                ("Tier: substantial (CI pending)", "substantial"), ("Tier: high-stakes, TBD by whom", "high-stakes"),
+                ("- ```markdown\n  Tier: routine + docs\n  ```\n\nTier: high-stakes", "high-stakes"),
+                ("1. ~~~\n   Tier: routine\n   ~~~", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
                 ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
                 ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
                 ("Tier: routine \u2192 TBD", None), ("Tier: routine -> ?", None), ("Tier: routine, then more", "routine"),
@@ -2401,7 +2410,8 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.assertEqual(helper.pr_body_tier(body)[0], expected)
         # Unclear is not the same as absent.
         for body, unclear in (("Tier: substantial \u2192 high-stakes", "substantial \u2192 high-stakes"), ("", None),
-                              ("Tier: critical", "critical"), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
+                              ("Tier: critical", "critical"), ("Tier: substantial (CI pending)", None),
+                              ("Tier: routine\n- ```\nTier: high-stakes", "a code block that does not end"), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
                               ("## Tier\n- [x] Substantial\n\nTouches three modules", None), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
                               ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),
                               ("## Tier\n\nroutine", None), ("Tier: substantial (was routine)", None),

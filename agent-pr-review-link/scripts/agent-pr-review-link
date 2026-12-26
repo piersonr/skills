@@ -11,7 +11,8 @@ The default starts a background job that runs `codex exec` and returns at once,
 printing the job's log, PID, and status command. The reviewer reviews the head
 resolved from the PR when the job starts. It works in Codex's sandbox with
 nothing writable, no network, no GitHub token, and no way to post. It can read
-the system's own files, the repository's stored history, and a folder the helper
+the system's own files, everything the repository has stored (stashed and unpushed
+work too), and a folder the helper
 makes for it, which holds the PR's description, commits, comments, earlier reviews and
 checks, and the AGENTS.md of the base commit. It cannot read the checkout's
 working files, its git settings, or anything else in the user's home, and the helper tests that
@@ -227,7 +228,7 @@ TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|
 TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
 # "routine -> TBD" names no tier yet, whatever it says first.
 TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21ff\u2794-\u27bf]|[-\u2013\u2014]+>"
-                          r"|(?:or|to|then|until|unless|if|was)\b)|\b(?:tbd|tbc|pending|undecided)\b", re.I)
+                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|pending|undecided)\b)", re.I)
 TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
 NOT_TIER_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
                          r"[ -](?:routine|substantial|high[- ]?stakes)\b", re.I)
@@ -259,7 +260,7 @@ TOOL_DIRS = tuple("%s/%s" % (root, name) for root in ("/opt/homebrew", "/usr/loc
 # may hold one, and the page the review goes to may be public.
 CREDENTIAL_RE = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}"
-    r"|(?i:\bauthorization\b\W{1,4}(?:basic|bearer|token)\s+[\w.~+/=-]{20})|://[^\s/:@]*:[^\s/@]{16,}@"
+    r"|(?i:\bauthorization\b[\"']?\s*[:=]\s*[\"']?(?:basic|bearer|token)\s+(?=\S*\d)[\w.~+/=-]{20})|://[^\s/:@]*:[^\s/@]{16,}@"
     r"|(?<![A-Za-z0-9])(?:A[KS]IA[0-9A-Z]{16}\b|sk-[A-Za-z0-9_-]{32}|[sr]k_live_[A-Za-z0-9]{20}|xox[abeoprs]-[A-Za-z0-9-]{20}"
     r"|do[opr]_v1_[a-f0-9]{64}|lin_(?:api|oauth)_[A-Za-z0-9]{32}|rt_[\w.-]{40}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10})"
     r"|hooks\.slack\.com/(?:services|workflows)/\w+/\w+|-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s>|+\"',-]*[A-Za-z0-9+/=]{40}")
@@ -433,7 +434,7 @@ def pr_body_tier(body):
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
-        mark = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        mark = re.match(r"^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
         if mark and fence is None:
             fence = mark.group(1)
             continue
@@ -461,12 +462,14 @@ def pr_body_tier(body):
             continue
         values.append(value)
         match = TIER_VALUE_RE.match(value)
-        if match and not TIER_OPEN_RE.search(value):
+        if match and not TIER_OPEN_RE.match(value):
             named.append((match.group(1) or "high-stakes").lower())
         else:
             unread.append(value)
         mentioned += [(match.group(1) or "high-stakes").lower()
                       for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
+    if fence:
+        unread.append("a code block that does not end")  # it may hide a declaration
     if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
         return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
     return None, one_line("; ".join(values or unread), 10 ** 6) or None
@@ -2455,10 +2458,12 @@ def post_review(job, prefix, review, shown):
     if outcome == "rejected" and comments and in_body and "(HTTP 422)" in detail:
         # GitHub refused the review as a whole, usually over one line's position. Nothing was posted.
         job_log("GitHub rejected the line comments (%s); posting every finding in the body" % detail)
+        job.pop("post_started")
         refused = not_postable(job)
         if refused is not None:
-            job.pop("post_started")
             return refused
+        job["post_started"] = utc_now()
+        write_state(prefix + ".json", job, private_dir=False)
         outcome, verified, detail = send_review(job, in_body[0], [])
     read = True
     if outcome == "unknown":
@@ -2675,13 +2680,24 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
         summary.update(status="finished", result="reviewed", failure_note=None, verified_review=late[1],
                        review_url=late[1]["url"])
         summary.update({key: late[0].get(key) for key in (
-            "run_id", "requested_model", "codex_thread_id", "codex_model", "codex_effort", "tier",
+            "run_id", "expected_head_sha", "requested_model", "codex_thread_id", "codex_model", "codex_effort", "tier",
             "saved_message", "log")})
         posted_by = late[0]["log"][:-len(".log")]
         summary.update(record=posted_by + ".json", pid_file=posted_by + ".pid", pid=job_pid_running(posted_by)[0],
                        saved_message_screened=bool(late[0].get("saved_message_screened")))
         return late[0]
 
+    others = [run for run in job.get("unconfirmed") or [] if run.get("expected_head_sha") != job.get("expected_head_sha")]
+    if others and not job.get("again") and not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting"):
+        # The PR may have gone back to a head that an earlier run reviewed.
+        try:
+            pr = lookup_live_pr(job, others)
+            runs = [run for run in others if run["expected_head_sha"] == pr["head_sha"]]
+            late = late_review(runs, list_github_reviews(host, owner, repo, number), pr) if runs else None
+        except OperationError:
+            late = None  # whatever is reported below reads the live PR again
+        if late:
+            code, job = 0, dict(adopt(late), unconfirmed=job["unconfirmed"])
     if not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting") and (
             summary["result"] not in ("reviewed", "head_moved")):
         # GitHub may have accepted the review after all, so look again rather than leave this head stuck.
@@ -2805,7 +2821,7 @@ def late_review(runs, reviews, wanted):
     return None
 
 
-def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier):
+def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier, repeat):
     """Do not ask for a second review of a head when an unconfirmed one reached GitHub after all."""
     if not runs:
         return
@@ -2816,7 +2832,8 @@ def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier):
     late = late_review(runs, reviews, pr)
     if late:
         raise OperationError("an earlier review of this head did reach GitHub: %s. No second review was started; %s"
-                             % (late[1]["url"], "--status now counts it" if late_review(
+                             % (late[1]["url"], "it still counts, though --status shows the failed --again run" if repeat else
+                                "--status now counts it" if late_review(
                                  runs, reviews, dict(pr, tier=higher_tier(last_tier, pr["tier"]))) else
                                 "it is enough for this PR's tier, but the last request was %s, so pass --tier %s "
                                 "if this PR still needs that review" % (last_tier, last_tier)))
@@ -2869,7 +2886,8 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
     earlier = unconfirmed_runs(read_job(pointer["job"]), pr["head_sha"], pointer["job"]) if existing else []
     if earlier and not again:
         pr = refreshed(earlier)
-        refuse_if_published_late(host, owner, repo, number, earlier, pr, existing["tier"])
+        refuse_if_published_late(host, owner, repo, number, earlier, pr, existing["tier"],
+                                 read_job(pointer["job"]).get("again"))
     if existing:
         last = read_job(pointer["job"])
         if last.get("post_started") and last.get("result") != "reviewed" and (

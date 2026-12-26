@@ -144,7 +144,7 @@ The default Codex PR review needs a current Codex CLI (`codex`) signed in with
 ChatGPT. It refuses to start with an API-key login, and it never runs in CI. It
 runs as a background job, with its log and PID under `~/.local/state/agent-jobs/`.
 Codex can write nothing, and has no network and no GitHub token. It can read the
-repository's stored history and system files, but not the checkout's working files (such as
+repository's stored history (stashed and unpushed work too) and system files, but not the checkout's working files (such as
 an ignored `.env`) or git settings, or the rest of your home. macOS still lets it see other
 running programs' environment variables, so don't request a review of a stranger's PR while
 a secret is exported in some session. The helper tests that before each review, and

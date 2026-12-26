@@ -36,7 +36,8 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      (with the result and the review URL) or `interrupted`.
      The reviewer runs `codex exec` on the ChatGPT login. It never uses an API
      key, and it never runs in CI. It can write nothing, and it has no network and
-     no GitHub token. It can read the repository's stored history, the PR context
+     no GitHub token. It can read everything the repository has stored (stashed
+     and unpushed work too), the PR context
      the helper saves for it, and system files, but not the checkout's working files
      or git settings, or the rest of your home. macOS still lets it see other running
      programs' environment variables. The helper tests that before each review, and
@@ -71,7 +72,7 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    - 6: the head moved, the PR was retargeted to another branch, or it now
      branches from its target at another commit.
    - 7: the review is finished but not on GitHub: GitHub refused it, it was sent
-     and does not appear, or it has too many findings to fit.
+     and does not appear, it has too many findings to fit, or the PR was closed.
    - 8: the background job failed to start.
    - 4: any other operational failure, including a failed or timed-out Codex
      run, no Codex CLI that supports the tier's model, `wrong_model` (Codex's
