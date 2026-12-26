@@ -2338,11 +2338,9 @@ class CodexHeadlessTests(unittest.TestCase):
         return [call["args"][i + 1] for i, a in enumerate(call["args"]) if a == "-c"]
 
     def test_high_stakes_uses_astra_at_high_effort(self):
-        # The description names the tier in any of the forms real PRs use, or the caller does.
         for body, args in (("- Tier (routine / substantial / high-stakes): high-stakes\n", ()),
-                           ("- Tier: High-stakes. Credential handling.\n", ()),
-                           ("## Review tier: high-stakes\n", ()), ("**Tier:** `high-stakes`\n", ()),
-                           ("", ("--tier", "high-stakes")),
+                           ("**Tier:** `High-stakes`.\n", ()),
+                           ("Tier: routine\n", ("--tier", "high-stakes")),
                            ("- Tier: high-stakes\n", ("--tier", "routine"))):  # a flag cannot lower it
             with self.subTest(body=body, args=args):
                 self.write("codex.log", "")
@@ -2361,7 +2359,7 @@ class CodexHeadlessTests(unittest.TestCase):
         for body, version, expected in (
                 ("- Tier (routine / substantial / high-stakes): substantial\n", "0.180.0", ("substantial", "gpt-6.2-sol", "high")),
                 ("Tier: substantial\n", "0.159.3", ("substantial", "gpt-6.1-sol", "high")),
-                ("- Tier: routine, not high-stakes\n", "0.159.3", ("routine", "gpt-6.1-terra", "medium"))):
+                ("- Tier: routine\n", "0.159.3", ("routine", "gpt-6.1-terra", "medium"))):
             with self.subTest(body=body, version=version):
                 self.write("codex.log", "")
                 self.write("reviews.json", "[]")
@@ -2372,158 +2370,71 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.assertEqual((done["tier"], done["codex_model"], done["codex_effort"]), expected)
                 self.forget()
                 self.assertIn('model="%s"' % expected[1], self.exec_configs())
-    def test_tier_lines(self):
-        helper = self.load_helper()
-        template = "- Tier (routine / substantial / high-stakes):"
-        for body, expected in (
-                ("1. Tier: high-stakes", "high-stakes"), ("Tier: __high-stakes__", "high-stakes"),
-                ("Tier: [high-stakes](#risks)", "high-stakes"), ("Tier: High stakes", "high-stakes"),
-                ("Tier (choose: routine / substantial / high-stakes): high-stakes", "high-stakes"),
-                ("**Risk tier:** high-stakes, touches login", "high-stakes"),
-                ("| Tier | high-stakes |", "high-stakes"), ("## Review tier\n\n**High-stakes** (login)", "high-stakes"),
-                ("Tier: substantial \u2192 high-stakes", None), ("Tier: routine for docs, high-stakes for login", None),
-                ("Tier: routine or high-stakes\n\nTier: routine", None),
-                ("Tier: substantial (now high-stakes)\n\nTier: high-stakes", "high-stakes"),
-                ("Tier: high-stakes / authentication", "high-stakes"), ("Tier: routine / docs", "routine"),
-                ("Tier: routine / TBD", None), ("Tier: high-stakes (CI pending)", "high-stakes"),
-                ("Tier: substantial (CI pending)", "substantial"), ("Tier: high-stakes, TBD by whom", "high-stakes"),
-                ("- ```markdown\n  Tier: routine + docs\n  ```\n\nTier: high-stakes", "high-stakes"),
-                ("1. ~~~\n   Tier: routine\n   ~~~", None), ("Tier: routine\n- ```\n  x\n\nTier: high-stakes", None),
-                ("```diff\n- ```\n  Tier: routine\n```\n\nTier: high-stakes", "high-stakes"),
-                ("Tier: routine (final tier pending)", None), ("Tier: substantial (pending CI)", "substantial"),
-                ("## Review tier:\n- [x] Routine", "routine"), ("**Tier:**\n\nHigh-stakes.", "high-stakes"),
-                ("Tier:\n- [ ] Routine\n- [x] Substantial\n- [x] High-stakes", "high-stakes"),
-                ("Tier: high-stakes\n```\nx", "high-stakes"), ("Tier: routine (pending final classification)", None),
-                ("Tier: routine, pending", None), ("Tier: routine; classification is still undecided", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
-                ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
-                ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
-                ("Tier: routine \u2192 TBD", None), ("Tier: routine -> ?", None), ("Tier: routine, then more", "routine"),
-                ("Tier: routine \u2192 high\u2013stakes", None), ("Tier: high\u2013stakes", "high-stakes"),
-                ("Tier: substantial until login changes", None), ("Tier: routine - docs only", "routine"),
-                ("## Tier\n- [x] Substantial\n- [x] High-stakes", "high-stakes"),
-                ("Tier: routine, not escalated to high-stakes", "routine"),
-                ("## Review tier\n\n- [ ] Routine\n- [ ] Substantial\n- [x] High-stakes", "high-stakes"),
-                ("- [ ] Tier: routine", None),
-                ("Tier: substantial (no auth changes) \u2192 high-stakes for payments", None),
-                ("Tier: substantial, not routine: high-stakes", None),
-                ("Tier: substantial, no longer just that but high-stakes", None),
-                ("Tier: routine\n\nTier: high-stakes", "high-stakes"),
-                (template + " substantial. No high-stakes boundary.\r\n", "substantial"),
-                ("Tier: routine, not high-stakes", "routine"),
-                (template, None), ("", None), ("| Tier | When |\n| --- | --- |", None),
-                ("```\nTier: high-stakes\n```", None), ("> Tier: high-stakes", None),
-                ("Tier rationale: high-stakes paths are untouched", None), ("<!--\nTier: high-stakes\n-->", None),
-                ("- Tier \u2014 high-stakes because", "high-stakes"), ("- Tier remains high-stakes", "high-stakes"),
-                ("Tier: high\u2011stakes", "high-stakes"), ("- [x] Tier: high-stakes", "high-stakes"),
-                ("- **High-stakes** for login", None),
-                ("Tier: TBD", None), ("Tier: routine / substantial / high-stakes", None), ("Tier: critical", None)):
-            with self.subTest(body=body):
-                self.assertEqual(helper.pr_body_tier(body)[0], expected)
-        # Unclear is not the same as absent.
-        for body, unclear in (("Tier: substantial \u2192 high-stakes", "substantial \u2192 high-stakes"), ("", None),
-                              ("Tier: critical", "critical"), ("Tier: substantial (CI pending)", None),
-                              ("Tier: substantial (pending CI)", None), ("Tier: substantial, pending checks", None),
-                              ("Tier: routine (tier TBD)", "routine (tier TBD)"),
-                              ("Tier: routine\n- ```\nTier: high-stakes",
-                               "a code block that does not end; Tier: routine; Tier: high-stakes"),
-                              ("## Tier:\nChoose one:\n- [x] Routine\n- [ ] High-stakes", "Choose one:"),
-                              ("Tier:\nHigh-stakes: login", "blank; High-stakes: login"),
-                              ("- [x] Routine", None), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
-                              ("## Tier\n- [x] Substantial\n\nTouches three modules", None), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
-                              ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),
-                              ("Tier:\nRoutine cleanup of old files", "blank; Routine cleanup of old files"),
-                              ("## Review tier:\n- [ ] Routine", "blank; - [ ] Routine"),
-                              ("## Tier\n\nroutine", None), ("Tier: substantial (was routine)", None),
-                              ("Tier: routine, not substantial", None), ("Tier: routine\nTier: TBD", "TBD"),
-                              ("Tier: " + "x" * 5000, "x" * 5000), ("## Tier\n- [x] Substantial\n- [x] High-stakes", None), ("Tier: routine", None), ("No label here", None)):
-            self.assertEqual(helper.pr_body_tier(body)[1], unclear)
+    TEMPLATE = "- Tier (routine / substantial / high-stakes):"
 
-    def test_ticked_boxes_count_whatever_comes_before_them(self):
-        helper = self.load_helper()
-        stated, boxes = "Tier: substantial\n\n", "- [ ] Routine\n- [x] High-stakes"
-        for body, expected in (
-                (stated + "## Review tier:\nChoose one:\n" + boxes, "high-stakes"),
-                (stated + "## Review tier:\n\nChoose one.\n\nIt sets the model.\n\n" + boxes, "high-stakes"),
-                (stated + "Tier:\nChoose one:\n" + boxes, "high-stakes"),
-                (stated + "Tier: choose one\n" + boxes + " (login)", "high-stakes"),
-                (stated + "## Tier\n### Choose one\n" + boxes, "high-stakes"),
-                (stated + "Change it if needed:\n" + boxes, "high-stakes"),
-                (stated + "## Tier\nChoose one:\n- [x] Routine\n- [ ] High-stakes", "substantial"),
-                # Not declarations: another section, and a checklist below a tier.
-                (stated + "## Checks\n- [x] High-stakes", "substantial"),
-                (stated + "- [x] High-stakes review not needed", "substantial"),
-                ("## Tier\nSubstantial\n\n- [x] High-stakes review not needed", "substantial"),
-                # A box that names no tier outright still stops a lower one from being assumed.
-                (stated + "## Tier\nChoose one:\n- [x] It is high-stakes", None)):
-            with self.subTest(body=body):
-                self.assertEqual(helper.pr_body_tier(body)[0], expected)
-        for text in (stated + "- [%s] Substantial review posted", stated + "Read this #12\n- [%s] Tests pass"):
-            self.assertEqual(helper.pr_body_tier(text % " "), helper.pr_body_tier(text % "x"))
-
-    def test_an_unclear_tier_keeps_the_highest_clear_one_as_its_floor(self):
+    def test_the_standard_tier_line(self):
         helper = self.load_helper()
         for body, expected in (
-                ("Tier: substantial\n\n```sh\nx", (None, "substantial")),
-                ("Tier: substantial\n\nTier: see below for high-stakes notes", (None, "substantial")),
-                ("Tier: routine\n\nTier: substantial or high-stakes", (None, "routine")),
-                ("Tier: substantial\n\nTier: TBD", ("substantial", "substantial")),
-                ("Tier: high-stakes\n```\nx", ("high-stakes", "high-stakes")),
-                ("Tier: substantial \u2192 high-stakes", (None, None)), ("", (None, None))):
+                ("Tier: routine", "routine"), ("Tier: substantial", "substantial"), ("Tier: high-stakes", "high-stakes"),
+                (self.TEMPLATE + " High-stakes", "high-stakes"), ("* **Tier:** `Substantial`.  ", "substantial"),
+                ("tier:routine", "routine"), ("Summary\r\n\r\n- Tier: high-stakes\r\n- Reason: login\r\n", "high-stakes"),
+                # Nothing else is read, whatever it mentions.
+                ("Tier: routine\n- Reason: nothing high-stakes\n- [x] High-stakes review not needed", "routine"),
+                ("Tier: routine\n\nTier-required checks ran. The tier, as set above, is final. Tier 1 support agrees.\n"
+                 "Tier rationale: small", "routine"),
+                ("<!-- Fill this in -->\n```sh\nrun\n```\nTier: routine\n```\nx", "routine")):
             with self.subTest(body=body):
-                self.assertEqual(helper.pr_body_tier(body)[::2], expected)
+                self.assertEqual(helper.pr_body_tier(body), (expected, None))
 
-    def test_the_flag_cannot_go_below_a_clear_tier(self):
-        for unclear in ("Tier: substantial\n\n```sh\nx\n", "Tier: substantial\n\nTier: see below for high-stakes notes\n"):
-            with self.subTest(body=unclear):
-                self.write("pr-body", unclear)
-                self.assertEqual(self.run_codex().returncode, 2)  # the caller still has to choose
-                self.start("--tier", "routine")
-                self.assertEqual(self.wait(0)["tier"], "substantial")
-                self.forget()
-                self.write("pr-body", "Tier: routine\n")
-                before = len(self.posts())
-                self.configure({"new_body": unclear})  # raised while it ran
-                self.start()
-                self.assertEqual(self.wait(4)["result"], "tier_raised")
-                self.assertEqual(len(self.posts()), before)
-                self.forget()
-                self.configure({})
-                self.write("pr-body", "Tier: routine\n")
-                self.start()
-                self.assertEqual(self.wait(0)["result"], "reviewed")
-                self.write("pr-body", unclear)  # raised after it was posted
-                done = self.wait(4)
-                self.assertEqual(done["result"], "tier_raised")
-                self.assertIn("now says substantial", done["failure_note"])
-                self.start("--tier", "routine")
-                self.assertEqual(self.wait(0)["tier"], "substantial")
-                self.forget()
+    def test_nothing_but_the_standard_line_gives_a_tier(self):
+        helper = self.load_helper()
+        for body in (
+                "", "No label here", "- **High-stakes** for login", "- [x] High-stakes", "Tier rationale: routine",
+                "Tier:", "Tier: TBD", "Tier: critical", self.TEMPLATE, "Tier: routine / substantial / high-stakes",
+                "Tier: high-stakes. Credential handling.", "Tier: high-stakes (login)", "Tier: routine, not high-stakes",
+                "Tier: high-stakes / high impact", "Tier: substantial \u2192 high-stakes", "Tier: routine?",
+                "Tier: ~~routine~~", "Tier: high stakes", "Tier: high\u2011stakes", "Tier \u2014 high-stakes",
+                "Tier remains routine", "Tier routine", "Review tier: routine", "## Tier: routine", "## Review tier\n\nroutine",
+                "Tier:\nroutine", "Tier (any): routine", "| Tier | routine |", "[Tier: routine](#x)", "<b>Tier:</b> routine",
+                "- [x] Tier: routine", "- [ ] Tier: routine", "> Tier: routine", "    Tier: routine", "1. Tier: routine",
+                # Not shown as a statement on GitHub.
+                "<!--\nTier: routine\n-->", "<!-- Tier: routine -->", "<!-- open\nTier: routine", "```\nTier: routine\n```",
+                "- ~~~text\n  Tier: routine\n  ~~~"):
+            with self.subTest(body=body):
+                tier, problem = helper.pr_body_tier(body)
+                self.assertIsNone(tier)
+                self.assertTrue(problem)
 
-    def test_boxes_beside_a_stated_tier_are_noticed(self):
-        body = "Tier: substantial\n\n## Review tier:\n\nChoose one:\n\n- [%s] Substantial\n- [%s] High-stakes\n"
-        self.write("pr-body", body % ("x", " "))
-        self.configure({"new_body": body % (" ", "x")})
-        self.start()
-        self.assertEqual(self.wait(4)["result"], "tier_raised")
-        self.assertEqual(self.posts(), [])
-        self.configure({})
-        self.write("pr-body", body % ("x", " "))
-        self.start()
-        self.assertEqual(self.wait(0)["tier"], "substantial")
-        self.write("pr-body", body % (" ", "x"))
-        self.assertEqual(self.wait(4)["result"], "tier_raised")
-        self.start()
-        self.assertEqual(self.wait(0)["tier"], "high-stakes")
+    def test_a_second_tier_line_is_never_ignored(self):
+        helper = self.load_helper()
+        for other in ("Tier: high-stakes", "Tier: routine", "Tier: TBD", "Tier:", "## Review tier\n- [x] High-stakes",
+                      "**Review tier:**\nhigh-stakes / high impact", "Cumulative tier remains high-stakes.", "| Tier | high-stakes |",
+                      "Tier \u2192 high-stakes", "- [ ] Tier: high-stakes", "> Tier: high-stakes", "```\nTier: high-stakes\n```",
+                      "<!-- Tier: high-stakes -->", "Tier (final): high-stakes", "<b>Tier</b>: high-stakes", "Tier - high-stakes",
+                      "Tier is high-stakes", "Tier = high-stakes", "[Tier](#x): high-stakes"):
+            for body in ("Tier: routine\n\n" + other, other + "\n\nTier: routine"):
+                with self.subTest(body=body):
+                    tier, problem = helper.pr_body_tier(body)
+                    self.assertIsNone(tier)
+                    self.assertIn("2 lines", problem)
 
-    def test_an_unstated_tier_needs_the_flag(self):
-        for body in ("", "Tier: critical\n", "- **High-stakes** for login\n"):
+    def test_a_hostile_description_is_read_quickly(self):
+        helper, started = self.load_helper(), time.monotonic()
+        for text in ("-", "a ", "[x]", "<b", "<!--", "`", "tier (", "a-", " ", "```\n", "> - "):
+            helper.pr_body_tier((text * 65000)[:65000] + "\nTier: routine")
+            helper.pr_body_tier("Tier: " + (text * 65000)[:65000])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_flag_does_not_stand_in_for_the_line(self):
+        for body in ("", "Tier: critical\n", "Tier: high-stakes. Login.\n", "Tier: routine\n\nTier: high-stakes\n"):
             self.write("pr-body", body)
-            r = self.run_codex()
-            self.assertEqual(r.returncode, 2)
-            self.assertIn(b"pass --tier", r.stderr)
+            for args in ((), ("--tier", "high-stakes")):
+                r = self.run_codex(*args)
+                self.assertEqual(r.returncode, 2, body)
+                self.assertIn(b"exactly one line", r.stderr)
+                self.assertIn(b"No review was started", r.stderr)
         self.assertEqual(self.codex_calls("exec"), [])
-        self.start("--tier", "substantial")
-        self.assertEqual(self.wait(0)["tier"], "substantial")
+        self.assertFalse(os.path.exists(self.jobs))
 
     def second_codex(self, name, version, login="Logged in using ChatGPT"):
         """A separate executable, so a test can tell which one was used."""
@@ -2607,9 +2518,11 @@ class CodexHeadlessTests(unittest.TestCase):
         for body in ("Tier: substantial\n", "Tier: high-stakes\n", unclear):  # raised after it finished
             self.write("pr-body", body)
             self.assertEqual(self.wait(4)["result"], "tier_raised", body)
-        for body in ("Tier: routine\n", ""):  # unchanged, or no longer stated
-            self.write("pr-body", body)
-            self.assertEqual(self.wait(0)["result"], "reviewed", body)
+        self.assertIn("exactly one line", self.wait(4)["failure_note"])
+        self.write("pr-body", "")  # no longer stated
+        self.assertEqual(self.wait(4)["result"], "tier_raised")
+        self.write("pr-body", "Tier: routine\n")  # put back
+        self.assertEqual(self.wait(0)["result"], "reviewed")
         self.write("posts.log", "")
         self.forget()
         for body in ("Tier: high-stakes\n", unclear):  # raised while it ran
@@ -2620,9 +2533,21 @@ class CodexHeadlessTests(unittest.TestCase):
             self.assertEqual(done["result"], "tier_raised", body)
             self.assertIn("not posted", done["failure_note"])
         self.assertEqual(self.posts(), [])
-        # The caller who names a tier has already seen the unclear line, so it does not count against them.
-        self.start("--tier", "substantial")
-        self.assertEqual(self.wait(0)["tier"], "substantial")
+        # Nothing is above high-stakes, so an unclear line cannot have raised that one.
+        self.write("pr-body", "Tier: high-stakes\n")
+        self.start()
+        self.assertEqual(self.wait(0)["tier"], "high-stakes")
+
+    def test_a_tier_line_that_turns_unclear_during_a_repeat_start_is_noticed(self):
+        self.write("pr-body", "Tier: routine\n")
+        self.start()
+        self.wait(0)
+        self.write("body-after-first", "Tier: routine \u2192 high-stakes\n")
+        r = self.run_codex()
+        self.assertEqual(r.returncode, 4)
+        self.assertIn(b"tier line changed", r.stderr)
+        self.assertEqual(len(self.codex_calls("exec")), 1)
+
     def test_bad_tier_is_refused(self):
         for args in (("--tier", "critical"), ("--tier", "routine", "--status"), ("--tier", "routine", "--link")):
             self.assertEqual(self.run_codex(*args).returncode, 2, args)
@@ -2734,43 +2659,13 @@ class CodexHeadlessTests(unittest.TestCase):
         """What the launcher before this one saved: no base branch and no merge base."""
         self.start()
         first = self.wait(0)
-        self.edit_record(first["record"], drop=("verified_review", "posted_by", "post_started", "tier", "tier_unclear",
+        self.edit_record(first["record"], drop=("verified_review", "posted_by", "post_started", "tier",
                                                 "base_ref", "base_sha", "merge_base"))
         old = self.wait(6)
         self.assertEqual(old["result"], "base_changed")
         self.assertIn("cannot be tied to the PR's diff", old["failure_note"])
         self.start()
         self.assertNotEqual(self.wait(0)["run_id"], first["run_id"])
-
-    def test_a_changed_tier_box_is_noticed_before_the_post_and_after(self):
-        boxes = "- [%s] Routine\n- [%s] High-stakes\n"
-        for body in ("## Review tier:\n\n" + boxes, "## Review tier:\n\nChoose one:\n\n" + boxes):
-            with self.subTest(body=body):
-                before = len(self.posts())
-                self.write("pr-body", body % ("x", " "))
-                self.configure({"meanwhile": {"pr-body": body % (" ", "x")}})
-                self.start("--tier", "routine")
-                self.assertEqual(self.wait(4)["result"], "tier_raised")
-                self.assertEqual(len(self.posts()), before)
-                self.write("pr-body", body % ("x", " "))
-                self.configure({})
-                self.start("--tier", "routine")
-                self.assertEqual(self.wait(0)["result"], "reviewed")
-                self.write("pr-body", body % (" ", "x"))
-                self.assertEqual(self.wait(4)["result"], "tier_raised")
-                self.forget()
-
-    def test_any_change_to_an_unclear_tier_shows(self):
-        helper = self.load_helper()
-        for before, after in (("Tier: TBD\n- [x] Routine (TBD)", "Tier: TBD\n- [x] High-stakes (TBD)"),
-                              ("| Tier | |\n|---|---|\n| Routine | x |", "| Tier | |\n|---|---|\n| High-stakes | x |"),
-                              ("Tier: ?\nIs it Routine?", "Tier: ?\nIs it High-stakes?"),
-                              ("Tier: -\n- Routine", "Tier: -\n- High-stakes"),
-                              ("Tier:\n", "Tier:\nHigh\u2011stakes: login"), ("Tier:\n", "Tier:\n**High**-stakes: login")):
-            old, new = helper.pr_body_tier(before), helper.pr_body_tier(after)
-            self.assertIsNone(old[0], before)
-            self.assertIn(new[0], (None, "high-stakes"), after)
-            self.assertNotEqual(old[:2], new[:2], after)
 
     def test_status_does_not_depend_on_reviews_of_other_heads(self):
         self.write("head", self.base)
@@ -2824,9 +2719,9 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertIsNone(helper.late_review(runs[:1], reviews, {"tier": "high-stakes"}))
         self.assertIsNone(helper.late_review(runs[2:], reviews, {"tier": "substantial"}))
         # Each run answers for the description and the target branch it was asked about.
-        run = dict(runs[2], tier_unclear="old text", base_ref="main", merge_base="b")
-        self.assertTrue(helper.late_review([run], reviews, {"tier": "routine", "tier_unclear": "old text", "base_ref": "main"}))
-        self.assertIsNone(helper.late_review([run], reviews, {"tier": "routine", "tier_unclear": "new text"}))
+        run = dict(runs[2], base_ref="main", merge_base="b")
+        self.assertTrue(helper.late_review([run], reviews, {"tier": "routine", "base_ref": "main"}))
+        self.assertIsNone(helper.late_review([run], reviews, {"tier": None, "tier_unclear": "two lines"}))
         self.assertIsNone(helper.late_review([run], reviews, {"tier": "routine", "base_ref": "release"}))
 
     def test_an_unreadable_review_list_is_not_reported_as_unpublished(self):

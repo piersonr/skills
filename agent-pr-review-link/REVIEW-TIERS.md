@@ -19,6 +19,20 @@ update. Size can raise the minimum tier; it never lowers a risk-based tier.
 
 Escalate a tier for novel or uncertain behavior, and record why.
 
+### The tier line
+
+State the tier in the pull request description on exactly one line that says nothing else:
+
+```
+Tier: high-stakes
+```
+
+The value is `routine`, `substantial`, or `high-stakes`. A list marker, bold or code marks, a
+final period, and a template's `Tier (routine / substantial / high-stakes):` label are fine. Put
+the reason on another line. When the tier changes, edit this line rather than adding a second
+one. `agent-pr-review-link codex` interprets no other wording, and refuses to start without this
+line or with a second line that looks like one.
+
 ## What each tier requires
 
 | Tier | Independent review before the PR | Local cross-lineage preflight | After the PR |
