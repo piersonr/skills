@@ -54,7 +54,7 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      Sol at high effort for substantial (GPT-6.1 Sol on an older Codex CLI), and
      GPT-6.3 Astra at high effort for high-stakes. The job reads the tier from the PR description's `Tier:` line, or from
      `--tier routine|substantial|high-stakes`, and uses the higher. Pass
-     `--tier` whenever you know it. The job refuses to start if it finds no tier,
+     `--tier` whenever you know it. The job refuses to start if it finds no clear tier,
      or if no installed Codex CLI supports the tier's model.
      `--interactive` (formerly `--open`, which still works) is the opt-out. It
      opens the Codex app with the request typed in, and nothing is sent until the

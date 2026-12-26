@@ -231,6 +231,8 @@ TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21f
                           r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|undecided|pending(?=\W*$|\s+(?:(?:a|the|final)\s+)*(?:decision|tier|classification)))\b"
                           # "pending CI" is about something else
                           r"|.*\b(?:tier|classification)\s+(?:is\s+)?(?:still\s+)?(?:tbd|tbc|undecided|pending)\b)", re.I)
+# A ticked "High-stakes" or "High-stakes (login)", but not "High-stakes review posted".
+TIER_BOX_RE = re.compile(r"^(?:routine|substantial|high[- ]?stakes)\s*(?:$|[^\w\s])", re.I)
 TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
 NOT_TIER_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
                          r"[ -](?:routine|substantial|high[- ]?stakes)\b", re.I)
@@ -425,16 +427,21 @@ def read_pause(seconds):
 
 
 def pr_body_tier(body):
-    """(tier, unclear): the highest tier a PR description's own Tier lines name, or None, and
+    """(tier, unclear, floor): the highest tier a PR description's own Tier lines name, or None, and
     the text of Tier lines that could not be read as one, whole, so that any edit to them shows.
     When that leaves no tier, every other line that mentions one is added: a layout this cannot
-    read, such as boxes below an introduction, may hold the declaration.
+    read may hold the declaration. FLOOR is then the highest tier that a line did name clearly:
+    the caller has to name a tier, but cannot go below that one.
+
+    Ticked boxes count up to the next heading, whatever text comes before them. After a line that
+    names a tier itself, only a box that is just a tier does: others may be a checklist.
 
     No tier never means routine: descriptions word this in too many ways to read them all,
     so a review does not start until the caller names the tier. That includes a line that
     names one tier and also mentions a higher one. Comments, code blocks, quotes and
     unticked boxes are not declarations."""
     named, mentioned, values, unread, fence, heading, blank = [], [], [], [], None, None, False
+    section, level = None, 0  # what ticked boxes mean here, and the depth of the heading that began it
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
     lines, recorded = re.sub("[\u2010\u2011]", "-", visible).splitlines(), set()
@@ -458,12 +465,18 @@ def pr_body_tier(body):
         if not text or (box and box.group(1) not in ("x", "X")):
             continue
         label = TIER_LABEL_RE.match(text)
+        depth = len(re.match(r"\s*(#{0,6})(?=\s|$)|", line).group(1) or "")
+        if depth and depth <= level and not label:
+            section = None
         # "## Review tier", with the value on the next line, or as ticked boxes. After a plain "Tier:",
         # the next line counts only if it is a box or nothing but a tier: it may be about something else.
         separator, value = label.groups() if label else (None, text if heading == "value" or heading and box or (
-            heading == "name" and re.match(r"(?i)(?:routine|substantial|high[- ]?stakes)\W*$", text)) else None)
+            heading == "name" and re.match(r"(?i)(?:routine|substantial|high[- ]?stakes)\W*$", text)) or (
+            box and section and (TIER_NAME_RE if section == "choice" else TIER_BOX_RE).search(text)) else None)
         if label:
             blank = bool(separator and not value)
+            stated = TIER_VALUE_RE.match(value or "") and not TIER_OPEN_RE.match(value)
+            section, level = "stated" if stated else "choice", depth or 6
             heading = None if value else "name" if separator and not line.lstrip().startswith("#") else "value"
         else:
             heading = "boxes" if heading and box else None
@@ -479,6 +492,7 @@ def pr_body_tier(body):
         match = TIER_VALUE_RE.match(value)
         if match and not TIER_OPEN_RE.match(value):
             named.append((match.group(1) or "high-stakes").lower())
+            section = section if box else "stated"
         else:
             unread.append(value)
         mentioned += [(match.group(1) or "high-stakes").lower()
@@ -486,14 +500,15 @@ def pr_body_tier(body):
     if fence:
         # It may hide a declaration, so do not guess. Nothing is above high-stakes, so that one stands.
         recorded.clear()
-        named, values = [tier for tier in named if tier == "high-stakes"], ["a code block that does not end"]
-    if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
-        return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
+        values = ["a code block that does not end"]
+    floor = higher_tier(*named)
+    if floor == "high-stakes" or floor and not fence and not tier_exceeds(higher_tier(*mentioned), floor):
+        return floor, one_line("; ".join(unread), 10 ** 6) or None, floor
     values = values or unread
     if values:
         plain = [" ".join(re.sub(r"[*_`]+", "", line).split()) for line in lines]
         values = values + [line for index, line in enumerate(plain) if index not in recorded and TIER_NAME_RE.search(line)]
-    return None, one_line("; ".join(values), 10 ** 6) or None
+    return None, one_line("; ".join(values), 10 ** 6) or None, floor
 
 
 def lookup_pr(url):
@@ -505,7 +520,7 @@ def lookup_pr(url):
             break
     if not isinstance(data, dict) or not data.get("headRefOid"):
         raise OperationError("could not read the pull request title and head with gh")
-    tier, unclear = pr_body_tier(str(data.get("body") or ""))
+    tier, unclear, floor = pr_body_tier(str(data.get("body") or ""))
     return {
         "title": clean_title(data.get("title") or ""),
         "head_sha": str(data["headRefOid"]),
@@ -515,6 +530,7 @@ def lookup_pr(url):
         "url": str(data.get("url") or url),
         "tier": tier,
         "tier_unclear": unclear,
+        "tier_floor": floor,
     }
 
 
@@ -1910,12 +1926,18 @@ def tier_exceeds(tier, ran):
     return bool(tier) and TIERS.index(tier) > TIERS.index(ran or "substantial")
 
 
+def least_tier(pr):
+    """The least a review of PR may run at, or None: the tier its description gives, or, when that
+    is unclear, the highest one it does name clearly."""
+    return higher_tier(pr.get("tier"), pr.get("tier_floor"))
+
+
 def tier_problem(job, pr):
     """Why JOB's review is not enough for the tier as PR gives it, or None."""
     ran = job.get("tier")
-    if tier_exceeds(pr.get("tier"), ran):
+    if tier_exceeds(least_tier(pr), ran):
         return ("the PR description now says %s, but this review ran at a lower tier (%s); request a review of "
-                "this head at that tier" % (pr["tier"], ran or "not recorded"))
+                "this head at that tier" % (least_tier(pr), ran or "not recorded"))
     # Records from before tiers were kept skip this: they never saved the line to compare with, so an old
     # review would lose its credit without any edit.
     if pr.get("tier_unclear") and pr["tier_unclear"] != job.get("tier_unclear") and ran in ("routine", "substantial"):
@@ -2801,6 +2823,7 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
     if pr["tier"] is None:
         raise UsageError("no review tier found in the PR description; pass --tier routine, substantial or "
                          "high-stakes, or add a line such as `Tier: substantial`. No review was started")
+    pr["tier"] = least_tier(pr)
     # Refuse now, not in the background, and check the login of the CLI that will run.
     check_codex_login(codex_pr_reviewer(pr["tier"])[0])
     pointer_path = codex_pr_pointer(host, owner, repo, number)
@@ -2882,7 +2905,7 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         live = lookup_live_pr({"url": url, "host": host, "owner": owner, "repo": repo}, runs)
         if live["head_sha"] != pr["head_sha"]:
             raise OperationError("the PR's head moved while the review was being started; start it again")
-        return dict(live, tier=higher_tier(pr["tier"], live["tier"]))
+        return dict(live, tier=higher_tier(pr["tier"], least_tier(live)))
 
     if pointer and isinstance(pointer.get("job"), str):
         try:
@@ -3070,7 +3093,7 @@ def codex_review_and_post(job, prefix, context):
         job.update(result="head_moved", failure_note="the PR head moved to %s before the review started; "
                    "nothing was reviewed" % pr["head_sha"])
         return EXIT_HEAD_MOVED
-    job["tier"] = higher_tier(job.get("tier"), pr["tier"])  # it may have been raised since the launch
+    job["tier"] = higher_tier(job.get("tier"), least_tier(pr))  # it may have been raised since the launch
     problem = tier_problem(job, pr)
     if problem:
         job.update(result="tier_raised", failure_note=problem + ". Nothing was reviewed")
