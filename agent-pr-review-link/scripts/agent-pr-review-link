@@ -498,6 +498,7 @@ def pr_body_tier(body):
         box = re.match(r"[\s>]*(?:[-*+]|\d+[.)])\s+\[([ xX])\]", line)
         row = bool(box) or line.lstrip(" >").startswith("|")
         if number == index:
+            source, listed = None, False  # a heading above the tier line was about that line
             continue
         if re.search(r"\btiers?\b", text, re.I):
             source = line

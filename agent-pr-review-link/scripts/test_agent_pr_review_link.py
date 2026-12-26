@@ -2391,6 +2391,7 @@ class CodexHeadlessTests(unittest.TestCase):
                  "- `tier` is parsed\nTier-1 text", "routine"),
                 ("Tier: routine\n- Reason: nothing substantial or high-stakes", "routine"),
                 ("Tier: substantial\n\nThe tier was routine before.", "substantial"),
+                ("## Tier and review evidence\n\n- Tier: substantial\n- Reason: no high-stakes areas", "substantial"),
                 ("Tier: routine\n\nChoose a tier:\n- [x] Routine\n- [ ] High-stakes\n\nNo high-stakes code.", "routine"),
                 ("Tier: routine\n\nThe free tier is unchanged.\nMore text.\nNo high-stakes code.", "routine"),
                 ("<!-- The tier policy covers high-stakes work. Tier: high-stakes -->\nTier: routine", "routine"),
