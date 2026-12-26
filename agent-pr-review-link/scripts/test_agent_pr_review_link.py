@@ -1320,7 +1320,8 @@ elif args[:2] == ["pr", "view"]:
     if (root / "head-after-first").exists() and not (root / "head-moved").exists():
         (root / "head").write_text((root / "head-after-first").read_text())  # moves after this answer
         (root / "head-moved").write_text("")
-    print(json.dumps({{"title": "Fixture change", "headRefOid": head, "baseRefOid": {base!r},
+    print(json.dumps({{"title": "Fixture change", "headRefOid": head,
+                      "baseRefOid": (root / "base-sha").read_text() if (root / "base-sha").exists() else {base!r},
                       "baseRefName": (root / "base-ref").read_text() if (root / "base-ref").exists() else "main",
                       "comments": [{{"body": "an earlier remark"}}],
                       "body": (root / "pr-body").read_text() if (root / "pr-body").exists() else "",
@@ -1332,7 +1333,11 @@ elif args[:2] == ["auth", "token"]:
     print("gho_FAKE_TOKEN_VALUE")
 elif args[:1] == ["api"] and "GET" in args and args[-3].endswith("/comments"):
     sys.exit(1) if (root / "no-inline-comments").exists() else print("[[]]")
-elif args == ["api", "--method", "POST", "repos/acme/widgets/pulls/7/reviews", "--input", "-"]:
+elif args[:3] == ["api", "--hostname", "github.com"] and "/compare/" in args[-1]:
+    if (root / "no-compare").exists():
+        sys.exit(1)
+    print(json.dumps({{"merge_base_commit": {{"sha": (root / "merge-base").read_text()}}}}))
+elif args == ["api", "--hostname", "github.com", "--method", "POST", "repos/acme/widgets/pulls/7/reviews", "--input", "-"]:
     payload = json.load(sys.stdin)
     with open(root / "posts.log", "a") as f:
         f.write(json.dumps(payload) + "\n")
@@ -1499,6 +1504,10 @@ class CodexHeadlessTests(unittest.TestCase):
     def write(self, name, text):
         with open(os.path.join(self.root, name), "w") as f:
             f.write(text)
+
+    def forget(self):
+        """Let the same head be reviewed again, as a new PR would be."""
+        os.unlink(os.path.join(self.state, "codex-pr--github.com--acme--widgets--pr7.json"))
 
     def read_pid(self, name):
         try:
@@ -1785,13 +1794,14 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.start()
                 done = self.wait(code)
                 self.assertEqual((done["result"], len(self.posts())), (result, sent))
+                self.assertEqual(done["saved_message"] in self.run_codex("--status").stdout.decode(), bool(code))
                 if sent == 2:
                     self.assertEqual(self.posts()[1]["comments"], [])
                     self.assertIn("Kept", self.posts()[1]["body"])
+                self.forget()
                 if code:
                     unknown = plan in ("vanish", "drop", "502")
                     self.assertEqual("check the PR before posting" in done["failure_note"], unknown)
-                    self.assertIn(done["saved_message"], self.run_codex("--status").stdout.decode())
                     self.assertEqual(self.log_lines(done)[-1], "exit=7")
 
     def test_a_post_that_never_answers_is_stopped_and_not_repeated(self):
@@ -1844,8 +1854,8 @@ class CodexHeadlessTests(unittest.TestCase):
         for cfg, plan, code, result, sent in (
                 ({"meanwhile": {"base-ref": "release"}}, "", 6, "base_changed", 0),
                 ({}, "422+head", 6, "head_moved", 1), ({}, "422+pr-body", 4, "tier_raised", 1),
-                ({"summary": "Found ghp_" + "a1" * 18}, "", 4, "failed", 0),
-                ({"summary": "Found gho_FAKE_TOKEN_VALUE here"}, "", 4, "failed", 0)):  # the token gh is using
+                ({"summary": "Found:\n\n\tghp_" + "a1" * 18}, "", 4, "credential_found", 0),
+                ({"summary": "Found gho_FAKE_TOKEN_VALUE here"}, "", 4, "credential_found", 0)):  # the token gh is using
             with self.subTest(result=result, cfg=cfg):
                 for name, text in (("head", self.head), ("pr-body", "Tier: substantial\n"), ("base-ref", "main"),
                                    ("posts.log", ""), ("gh.post", plan)):
@@ -1943,11 +1953,24 @@ class CodexHeadlessTests(unittest.TestCase):
 
     def test_a_finding_cannot_hide_what_follows_it(self):
         helper = self.load_helper()
-        for text, end in (("```php\ncode", "\n```"), ("- x\n  ~~~~\n  ~~~\n  code", "\n  ~~~~"), ("````\n```\ncode", "\n````"),
-                          ("```\ncode\n``` not an end", "\n```"), ("```\ncode\n```", ""), ("```a``` b", ""), ("plain", "")):
-            self.assertEqual(helper.safe_markdown(text), text + end)
+        # Blocks that close cleanly stay as they are, wherever they start.
+        for text in ("```\n@x <?php\n```", "~~~css\n@media\n~~~", "````\n```\n@x\n```\n````", "- ```php\n  @foo();\n  ```\n\nThen",
+                     "1. x\n\n   ```\n   @y\n   ```\n2. z", "> ```\n> @x\n> ```\nafter", "```a``` b", "plain", "- x\n\n    ```\n    @a\n    ```"):
+            self.assertEqual(helper.safe_markdown(text), text)
+        self.assertEqual(helper.safe_markdown("- ```\n  a\n  ```\n\ncc @who"), "- ```\n  a\n  ```\n\ncc @\u200bwho")
+        # Anything else is shown as written, in a block that does close.
+        for text in ("```php\ncode", "- x\n  ~~~~\n  ~~~\n  code", "```\ncode\n``` not an end", "- ```\n  a\n```\nb",
+                     "> ```\n> a\n\nb\n```\nc", "    ```\n@who\n    ```"):
+            self.assertEqual(helper.safe_markdown(text), "````text\n%s\n````" % text if "```" in text else
+                             "```text\n%s\n```" % text)
         self.assertIn("\n```\n\n*(Cut here", helper.clipped("```\n" + "long " * 20, 50))
-        self.assertEqual(helper.safe_markdown("<?php x <!DOCTYPE `<?php`"), "&lt;?php x &lt;!DOCTYPE `<?php`")
+        self.assertIn("\n  ```\n\n*(Cut here", helper.clipped("- ```\n  " + "long " * 20, 50))
+        self.assertEqual(helper.safe_markdown("<?php x <details> </b> <https://x.invalid> a < b `<?php`"),
+                         "&lt;?php x &lt;details> &lt;/b> <https://x.invalid> a < b `<?php`")
+        for text in ("\\`@who\\`", "``@who`", "`a\n\n@who`"):
+            self.assertNotIn("@who", helper.safe_markdown(text))
+        for text in ("``a ` @who``", "`a\n@who`"):
+            self.assertEqual(helper.safe_markdown(text), text)
 
     def test_the_home_directory_is_not_named(self):
         helper = self.load_helper()
@@ -1957,6 +1980,132 @@ class CodexHeadlessTests(unittest.TestCase):
             self.assertEqual(helper.finding_place({"path": "/Users/someone/a.php"}), " (`~/a.php`)")
         with mock.patch.dict(os.environ, {"HOME": "/root"}):
             self.assertEqual(helper.safe_markdown("in /root/x"), "in /root/x")
+
+    def test_credentials_are_found_wherever_they_are(self):
+        helper = self.load_helper()
+        key = "-----BEGIN PRIVATE KEY-----%s" + "Ab1+" * 12
+        with mock.patch.object(helper, "run_quiet", return_value="live-token"):
+            for text in ("\tghp_" + "a1" * 18, "\rghp_" + "a1" * 18, "KEY_ghp_" + "a1" * 18, key % "\r\n", key % "\n", "live-token",
+                         "npm_" + "a1" * 18, "dop_v1_" + "a1" * 32, "lin_api_" + "a1" * 20, "ASIA" + "A1" * 8):
+                for review in ({"summary": text, "findings": []},
+                               {"summary": "s", "findings": [{"title": "t", "body": text, "path": None}]},
+                               {"summary": "s", "findings": [{"title": "t", "body": "b", "path": text}]}):
+                    self.assertTrue(helper.holds_credential(review, "github.com"), repr(text))
+            self.assertFalse(helper.holds_credential({"summary": "task-" + "a" * 40 + " ghp_short", "findings": []}, "github.com"))
+        with mock.patch.object(helper, "run_quiet", return_value=None):
+            self.assertRaises(helper.OperationError, helper.holds_credential, {"summary": "s", "findings": []}, "github.com")
+
+    def test_every_github_call_names_the_server(self):
+        self.write("gh.post", "lost")
+        self.start(extra={"GH_HOST": "ghe.example.invalid"})
+        self.wait(0)
+        with open(os.path.join(self.root, "gh.log")) as f:
+            calls = [json.loads(line) for line in f]
+        api = [call for call in calls if call[0] == "api"]
+        self.assertGreater(len(api), 2)
+        for call in api:
+            self.assertEqual(call[1:3], ["--hostname", "github.com"])
+
+    def test_a_rewritten_target_branch_needs_a_new_review(self):
+        self.start()
+        self.wait(0)
+        self.write("base-sha", "c" * 40)
+        self.write("merge-base", self.base)  # it only gained commits
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+        self.write("merge-base", "d" * 40)
+        self.assertEqual(self.wait(6)["result"], "base_changed")
+        self.write("no-compare", "")
+        self.assertEqual(self.wait(4)["result"], "verification_unavailable")
+
+    def test_a_reviewed_head_is_not_reviewed_twice(self):
+        self.start()
+        first = self.wait(0)
+        again = self.start()
+        self.assertTrue(again["duplicate_suppressed"])
+        self.assertEqual((again["run_id"], len(self.posts())), (first["run_id"], 1))
+        self.write("base-ref", "release")
+        self.assertNotIn("duplicate_suppressed", self.start())
+        self.wait(0)
+        self.assertNotIn("duplicate_suppressed", self.start("--tier", "high-stakes"))
+        self.wait(0)
+        self.assertEqual(len(self.posts()), 3)
+
+    def test_an_exit_line_from_codex_does_not_end_the_job(self):
+        self.configure({"sleep": 30})
+        started = self.start()
+        self.wait_for_codex()
+        with open(started["log"], "a") as f:
+            f.write("exit=0\n")
+        self.assertEqual(json.loads(self.run_codex("--status", "--json").stdout.decode())["status"], "running")
+        self.assertTrue(self.start()["duplicate_suppressed"])
+        os.kill(started["pid"], signal.SIGKILL)
+        time.sleep(0.2)
+        self.assertEqual(json.loads(self.run_codex("--status", "--json").stdout.decode())["status"], "interrupted")
+
+    def test_a_job_that_ps_cannot_name_counts_as_running(self):
+        helper = self.load_helper()
+        with mock.patch.multiple(helper, read_text=lambda path: str(os.getpid()), run_quiet=lambda *a, **k: None):
+            self.assertEqual(helper.job_pid_running("p"), (os.getpid(), True))
+
+    def test_the_live_pr_is_the_last_thing_read_before_a_post(self):
+        helper = self.load_helper()
+        order = []
+        job = {"url": "u", "host": "h", "owner": "o", "repo": "r", "number": 1, "expected_head_sha": self.head,
+               "tier": "routine", "unconfirmed": [{"review_marker": "m", "expected_head_sha": self.head}]}
+        pr = {"head_sha": self.head, "tier": None, "tier_unclear": None, "base_ref": "main", "base_sha": ""}
+        with mock.patch.multiple(helper, list_github_reviews=lambda *a: order.append("list") or [],
+                                 lookup_pr=lambda url: order.append("pr") or pr):
+            self.assertIsNone(helper.not_postable(job))
+        self.assertEqual(order, ["list", "pr"])
+
+    def test_status_counts_the_late_review_of_the_current_target(self):
+        for base in ("main", "release"):
+            self.write("base-ref", base)
+            self.write("gh.post", "vanish")
+            self.start()
+            last = self.wait(7)
+        self.write("reviews.json", json.dumps([
+            {"body": post["body"], "commit_id": post["commit_id"], "state": "COMMENTED", "submitted_at": "x",
+             "html_url": "u"} for post in self.posts()]))  # both turn up after all
+        done = self.wait(0)
+        self.assertEqual((done["result"], done["run_id"]), ("reviewed", last["run_id"]))
+        self.assertIn(b"did reach GitHub", self.run_codex().stderr)
+
+    def test_a_killed_job_of_the_old_helper_may_have_posted(self):
+        helper = self.load_helper()
+        self.assertTrue(helper.may_have_posted({"codex_pid": 5}))
+        self.assertFalse(helper.may_have_posted({"codex_pid": 5, "posted_by": "agent-pr-review-link"}))
+
+    def test_a_request_timeout_is_not_a_rejection(self):
+        self.write("gh.post", "408")
+        self.start()
+        self.wait(7)
+        self.assertEqual(len(self.posts()), 1)
+        r = self.run_codex("--status", "--json")
+        self.assertIn("check the PR", json.loads(r.stdout.decode())["failure_note"])
+
+    def test_diff_lines_at_the_edges(self):
+        helper = self.load_helper()
+        folder = os.path.join(self.root, "edges")
+        os.mkdir(folder)
+        self.git("init", "-q", folder=folder)
+        def commit(name, text):
+            for old in os.listdir(folder):
+                if old != ".git":
+                    os.unlink(os.path.join(folder, old))
+            with open(os.path.join(folder, name), "w", newline="") as f:
+                f.write(text)
+            self.git("add", "-A", folder=folder)
+            self.git("commit", "-q", "-m", "x", folder=folder)
+            return self.git("rev-parse", "HEAD", folder=folder)
+        rows = ["row %d\r\n" % n for n in range(1, 20)]
+        base = commit("a.txt", "".join(rows) + "old\n\n\n")
+        head = commit("b.txt", "".join(rows) + "new\n\n\n")
+        shown = helper.diff_lines(folder, base, head)
+        self.assertEqual(shown, {("b.txt", "RIGHT"): set(range(17, 23)), ("b.txt", "LEFT"): set(range(17, 23))})
+        bare = commit("b.txt", "".join(rows) + "new, no newline")
+        end = commit("b.txt", "".join(rows) + "newer\nlast")
+        self.assertEqual(helper.diff_lines(folder, bare, end)[("b.txt", "RIGHT")], {17, 18, 19, 20, 21})
 
     def test_half_a_surrogate_pair_does_not_lose_the_review(self):
         self.configure({"summary": "odd \ud800 text"})
@@ -1999,6 +2148,7 @@ class CodexHeadlessTests(unittest.TestCase):
                 done = self.wait(0)
                 self.assertEqual((done["tier"], done["codex_model"], done["codex_effort"]),
                                  ("high-stakes", "gpt-6.3-astra", "high"))
+                self.forget()
                 configs = self.exec_configs()
                 self.assertIn('model="gpt-6.3-astra"', configs)
                 self.assertIn('model_reasoning_effort="high"', configs)
@@ -2016,6 +2166,7 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.start()
                 done = self.wait(0)
                 self.assertEqual((done["tier"], done["codex_model"], done["codex_effort"]), expected)
+                self.forget()
                 self.assertIn('model="%s"' % expected[1], self.exec_configs())
     def test_tier_lines(self):
         helper = self.load_helper()
@@ -2053,7 +2204,8 @@ class CodexHeadlessTests(unittest.TestCase):
                               ("Tier: critical", "critical"), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
                               ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),
                               ("## Tier\n\nroutine", None), ("Tier: substantial (was routine)", None),
-                              ("Tier: routine, not substantial", None), ("Tier: routine", None), ("No label here", None)):
+                              ("Tier: routine, not substantial", None), ("Tier: routine\nTier: TBD", "TBD"),
+                              ("Tier: " + "x" * 5000, "x" * 5000), ("## Tier\n- [x] Substantial\n- [x] High-stakes", None), ("Tier: routine", None), ("No label here", None)):
             self.assertEqual(helper.pr_body_tier(body)[1], unclear)
 
     def test_an_unstated_tier_needs_the_flag(self):
@@ -2150,6 +2302,7 @@ class CodexHeadlessTests(unittest.TestCase):
             self.write("pr-body", body)
             self.assertEqual(self.wait(0)["result"], "reviewed", body)
         self.write("posts.log", "")
+        self.forget()
         for body in ("Tier: high-stakes\n", unclear):  # raised while it ran
             self.write("pr-body", "Tier: routine\n")
             self.configure({"new_body": body})
@@ -2286,6 +2439,7 @@ class CodexHeadlessTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.wait(0)["result"], "reviewed")
         self.write("reviews.json", "[]")
+        self.forget()
         self.write("gh.post", "vanish")
         self.write("reviews-failures", "99")
         self.start()
@@ -2461,7 +2615,8 @@ class CodexJobSummaryRaceTests(unittest.TestCase):
 
     def finish(self):
         # The job's own order: the final record, then the exit line, then it exits.
-        self.helper["write_state"](self.prefix + ".json", dict(self.job, result="reviewed"), private_dir=False)
+        self.helper["write_state"](self.prefix + ".json", dict(self.job, result="reviewed", exit_code=0,
+                                                                       finished_at="x"), private_dir=False)
         with open(self.prefix + ".log", "a") as f:
             f.write("exit=0\n")
 

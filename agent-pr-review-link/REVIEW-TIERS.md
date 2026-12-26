@@ -174,7 +174,9 @@ A cross-lineage review is published as the reviewer's own words, by one of two r
 - **The launcher that ran the reviewer** (`agent-pr-review-link`), when the reviewer
   has no way to post. The launcher is a fixed program, not an agent. It posts the
   reviewer's text without choosing, dropping or rewording findings; it only arranges
-  them, disarms @mentions and HTML comments, and cuts text too long for GitHub. It
+  them, disarms @mentions and HTML, shows text whose code blocks do not close as
+  written, writes the user's home directory as `~`, and cuts text too long for
+  GitHub. A review that holds a credential is not posted at all. It
   labels the review with the reviewer's lineage, model, effort and reviewed head, says
   that it did the posting, and posts only while that head is live.
 
@@ -201,6 +203,7 @@ exists, request the review through the reviewing lineage's own CLI:
   resolved at launch, with a read-only filesystem, no network and no GitHub
   token; the launcher posts the review. Codex can still read other local files,
   so the launcher refuses to post text that holds a credential in a known format.
+  A credential in any other format would not be recognized.
   The tier, from the PR description or `--tier`, whichever is higher, sets the
   model: GPT-6.1 Terra at medium effort for routine, GPT-6.2 Sol at high effort
   for substantial (GPT-6.1 Sol on an older Codex CLI), and GPT-6.3 Astra at high
@@ -208,7 +211,7 @@ exists, request the review through the reviewing lineage's own CLI:
   `agent-pr-review-link codex --status --json <full-pr-url>`: only a `finished`
   job with result `reviewed` counts. A job that reports `head_moved`,
   `stale_head`, `base_changed`, `verification_unavailable`, `not_published`,
-  `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
+  `wrong_model`, `credential_found`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
   review of the current head.
   `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,

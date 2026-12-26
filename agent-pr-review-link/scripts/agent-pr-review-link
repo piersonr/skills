@@ -21,7 +21,8 @@ written by Codex, in Codex's words. It is posted only if Codex's own session
 record shows the required model and effort, the PR's head and target branch have
 not changed, the PR's tier has not been raised, and the text holds neither the
 gh token in use nor anything in a known credential format. The path of the
-user's home directory is written as ~. It is sent once. If GitHub's answer is lost, the
+user's home directory is written as ~. A head that already has a review good
+enough for the PR gets no second one. It is sent once. If GitHub's answer is lost, the
 helper looks for the review rather than sending it again. The one repeat is
 after GitHub rejects the line comments, when nothing was posted: every finding
 then goes in the body.
@@ -31,9 +32,9 @@ and it never starts inside CI. The reviewer's environment is an allowlist, so no
 OPENAI_API_KEY, OpenRouter, GitHub, or other key reaches it. The sandbox stops
 writes and network use, not reads: the reviewer can read other files on this
 machine, and only its instructions keep it to the repository. --status and --wait
-check the live head again whenever they report a review, and report stale_head
-or base_changed (exit 6 from --wait) once the PR has moved on or been
-retargeted. --wait blocks until the job ends and exits with the job's code; a
+check the live PR again whenever they report a review, and report stale_head or
+base_changed (exit 6 from --wait) once the PR has moved on, been retargeted, or
+branches from its target at another commit. --wait blocks until the job ends and exits with the job's code; a
 calling harness can run it in the background to be woken when the review finishes.
 
 Each tier has its own model; the Codex CLI's default is never used:
@@ -145,7 +146,7 @@ Exit status:
        Codex run and a refusal to run inside CI
     5  Codex is not logged in with ChatGPT (signed out, or signed in with an
        API key)
-    6  the PR head or target branch changed before, during, or after the review
+    6  the PR's head, target branch, or merge base changed before, during, or after the review
     7  the headless review finished, but no published review on the expected
        head carries the run's marker
     8  the headless review job failed to start
@@ -244,9 +245,10 @@ PR_BODY_MAX = 60000  # GitHub's limit is 65536 characters
 # Credentials in their issuers' own formats. A review that holds one is not posted: the reviewer can
 # read this machine's files, and the page it goes to may be public.
 CREDENTIAL_RE = re.compile(
-    r"\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_[A-Za-z0-9_]{50}|\bglpat-[\w-]{20}|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bsk-[A-Za-z0-9_-]{32}|\b[sr]k_live_[A-Za-z0-9]{20}|\bxox[abeoprs]-[A-Za-z0-9-]{20}|\bAIza[\w-]{35}"
-    r"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10}|-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{40}")
+    r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[\w-]{20}|A[KS]IA[0-9A-Z]{16}\b"
+    r"|sk-[A-Za-z0-9_-]{32}|[sr]k_live_[A-Za-z0-9]{20}|xox[abeoprs]-[A-Za-z0-9-]{20}|AIza[\w-]{35}|npm_[A-Za-z0-9]{36}"
+    r"|do[opr]_v1_[a-f0-9]{64}|lin_(?:api|oauth)_[A-Za-z0-9]{32}|rt_[\w.-]{40}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10})"
+    r"|hooks\.slack\.com/(?:services|workflows)/\w+/\w+|-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{40}")
 SEVERITIES = ("P0", "P1", "P2", "P3")
 # What Codex must return. Every field is required, as strict output schemas demand.
 REVIEW_SCHEMA = {
@@ -371,8 +373,8 @@ def claude_launch_env():
     return env
 
 
-def run_quiet(argv, cwd=None, timeout=CMD_TIMEOUT_SECONDS, env=None):
-    """Run a command and return stripped stdout, or None. Never echo output."""
+def run_quiet(argv, cwd=None, timeout=CMD_TIMEOUT_SECONDS, env=None, strip=True):
+    """Run a command and return its stdout, or None. Never echo output."""
     try:
         proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -381,7 +383,8 @@ def run_quiet(argv, cwd=None, timeout=CMD_TIMEOUT_SECONDS, env=None):
         return None
     if proc.returncode != 0:
         return None
-    return proc.stdout.decode("utf-8", "replace").strip()
+    text = proc.stdout.decode("utf-8", "replace")
+    return text.strip() if strip else text
 
 
 def run_json(argv, cwd=None, timeout=CMD_TIMEOUT_SECONDS, env=None):
@@ -404,14 +407,14 @@ def read_pause(seconds):
 
 
 def pr_body_tier(body):
-    """(tier, unclear): the highest tier a PR description's own Tier lines name, or None, and,
-    when there is none, the text of Tier lines that could not be read as one.
+    """(tier, unclear): the highest tier a PR description's own Tier lines name, or None, and
+    the text of Tier lines that could not be read as one, whole, so that any edit to them shows.
 
     No tier never means routine: descriptions word this in too many ways to read them all,
     so a review does not start until the caller names the tier. That includes a line that
     names one tier and also mentions a higher one. Comments, code blocks, quotes and
     unticked boxes are not declarations."""
-    named, mentioned, values, fence, heading = [], [], [], None, False
+    named, mentioned, values, unread, fence, heading = [], [], [], [], None, False
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
         mark = re.match(r"^\s*(```|~~~)", line)
@@ -430,27 +433,30 @@ def pr_body_tier(body):
             continue
         label = TIER_LABEL_RE.match(text)
         separator, value = label.groups() if label else (None, text if heading else None)
-        heading = bool(label) and separator is None  # "## Review tier", with the value on the next line
+        # "## Review tier", with the value on the next line, or as ticked boxes
+        heading = bool(label) and separator is None or heading and bool(box)
         if not value:
             if separator:
-                values.append("blank")
+                unread.append("blank")
             continue
         values.append(value)
         match = TIER_VALUE_RE.match(value)
         if match:
             named.append((match.group(1) or "high-stakes").lower())
+        else:
+            unread.append(value)
         mentioned += [(match.group(1) or "high-stakes").lower()
                       for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
     if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
-        return higher_tier(*named), None
-    return None, one_line("; ".join(values)) or None
+        return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
+    return None, one_line("; ".join(values or unread), 10 ** 6) or None
 
 
 def lookup_pr(url):
     data = None
     for delay in READ_RETRY_SECONDS:
         read_pause(delay)
-        data = run_json(["gh", "pr", "view", url, "--json", "title,headRefOid,baseRefName,state,url,body"])
+        data = run_json(["gh", "pr", "view", url, "--json", "title,headRefOid,baseRefName,baseRefOid,state,url,body"])
         if data is not None:
             break
     if not isinstance(data, dict) or not data.get("headRefOid"):
@@ -460,6 +466,7 @@ def lookup_pr(url):
         "title": clean_title(data.get("title") or ""),
         "head_sha": str(data["headRefOid"]),
         "base_ref": str(data.get("baseRefName") or ""),
+        "base_sha": str(data.get("baseRefOid") or ""),
         "state": str(data.get("state") or "UNKNOWN").upper(),
         "url": str(data.get("url") or url),
         "tier": tier,
@@ -797,10 +804,7 @@ def launch_claude(prompt, display_name, folder, resume_session_id=None):
 
 def list_github_reviews(host, owner, repo, number):
     endpoint = "repos/%s/%s/pulls/%d/reviews" % (owner, repo, number)
-    argv = ["gh", "api"]
-    if host.split(":")[0].lower() != "github.com":
-        argv += ["--hostname", host.split(":")[0]]
-    argv += ["--method", "GET", endpoint, "--paginate", "--slurp"]
+    argv = gh_api(host, "--method", "GET", endpoint, "--paginate", "--slurp")
     data = None
     for delay in READ_RETRY_SECONDS:
         read_pause(delay)
@@ -1869,12 +1873,33 @@ def tier_problem(job, pr):
     return None
 
 
+def lookup_live_pr(job, runs):
+    """The PR as it is now, with its merge base if the target branch moved since one of RUNS."""
+    pr = lookup_pr(job["url"])
+    if any(run.get("merge_base") and run.get("base_sha") != pr["base_sha"] for run in runs):
+        # The second page holds no files, which can be large and are not needed.
+        argv = gh_api(job["host"], "--method", "GET", "repos/%s/%s/compare/%s...%s?per_page=1&page=2" % (
+            job["owner"], job["repo"], pr["base_sha"], pr["head_sha"]))
+        for delay in READ_RETRY_SECONDS:
+            read_pause(delay)
+            data = run_json(argv, timeout=PR_READ_TIMEOUT_SECONDS)
+            if isinstance(data, dict) and isinstance(data.get("merge_base_commit"), dict):
+                pr["merge_base"] = data["merge_base_commit"].get("sha")
+                break
+        if not pr.get("merge_base"):
+            raise OperationError("could not read where the PR now branches from its target; try again later")
+    return pr
+
+
 def base_problem(job, pr):
     """Why JOB's review covers another diff although the head is the same, or None. The target branch
-    merely gaining commits does not change what a PR's diff shows."""
+    merely gaining commits does not change what a PR's diff shows; the point it branches from does."""
     if job.get("base_ref") and pr.get("base_ref") and job["base_ref"] != pr["base_ref"]:
         return "the PR now targets %s, but the review compared it with %s; review the new diff" % (
             pr["base_ref"], job["base_ref"])
+    if job.get("merge_base") and pr.get("merge_base") and job["merge_base"] != pr["merge_base"]:
+        return "the PR now branches from its target at %s, but the review compared it with %s; review the new diff" % (
+            pr["merge_base"][:12], job["merge_base"][:12])
     return None
 
 
@@ -1959,10 +1984,8 @@ def codex_pr_args(binary, model, effort):
 
 
 def gh_api(host, *args):
-    argv = ["gh", "api"]
-    if gh_hostname(host) != "github.com":
-        argv += ["--hostname", gh_hostname(host)]
-    return argv + list(args)
+    # Always named: gh would otherwise follow GH_HOST, or its own default, to another server.
+    return ["gh", "api", "--hostname", gh_hostname(host)] + list(args)
 
 
 def have_commits(folder, *commits):
@@ -2066,7 +2089,7 @@ def diff_lines(folder, base, head):
                       # The user's own diff settings would move the hunks away from the ones GitHub shows.
                       "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0", "--no-relative",
                       "--submodule=short", "--find-renames", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
-                      "%s...%s" % (base, head)], cwd=folder, timeout=PR_READ_TIMEOUT_SECONDS)
+                      "%s...%s" % (base, head)], cwd=folder, timeout=PR_READ_TIMEOUT_SECONDS, strip=False)
     if text is None:
         return None
     shown, old, new, old_left, new_left = {}, None, None, 0, 0
@@ -2116,10 +2139,16 @@ def parse_review(text, head):
     return data, None
 
 
-def holds_credential(text, host):
-    """True if TEXT holds something in a known credential format, or the token gh is using now."""
+def holds_credential(review, host):
+    """True if REVIEW holds something in a known credential format, or the token gh is using now."""
     token = run_quiet(["gh", "auth", "token", "--hostname", gh_hostname(host)])
-    return bool(CREDENTIAL_RE.search(text) or (token and token in text))
+    if not token:
+        raise OperationError("gh's token could not be read to make sure the review does not hold it, so the review "
+                             "was not posted")
+    # The text itself, not its JSON, where an escaped tab would run into what follows it.
+    parts = [review["summary"]] + [str(finding.get(key) or "") for finding in review["findings"]
+                                   for key in ("title", "body", "path")]
+    return any(CREDENTIAL_RE.search(part) or token in part for part in parts)
 
 
 def without_home(text):
@@ -2131,36 +2160,65 @@ def without_home(text):
     return text
 
 
-def fences_closed(text):
-    """TEXT with a code block it leaves open closed, so that it cannot swallow what follows."""
-    fence = None
+FENCE_RE = re.compile(r"^((?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*)(`{3,}|~{3,})(.*)$")
+
+
+def split_code(text):
+    """([(whether it is a code block, its text)], the fence left open or None, whether that reading is certain)."""
+    chunks, fence, certain, in_list = [], None, True, False
     for line in text.split("\n"):
-        mark = re.match(r"^([ \t]*)(`{3,}|~{3,})(.*)$", line)
-        if not mark:
-            continue
-        indent, run, rest = mark.groups()
-        if fence is None:
-            if run[0] == "~" or "`" not in rest:
-                fence = (indent, run)
-        elif run[0] == fence[1][0] and len(run) >= len(fence[1]) and not rest.strip():
-            fence = None
-    return text + "\n" + "".join(fence) if fence else text
+        line_is_code, mark = fence is not None, FENCE_RE.match(line)
+        if fence:
+            prefix, run = fence
+            lead = re.match(r"[ \t>]*", line).group()
+            if line.strip() and (lead.count(">") < prefix.count(">") or
+                                 ">" not in prefix and len(lead.expandtabs(4)) < len(prefix)):
+                certain = False  # leaving a list or a quote ends its code block, whatever comes later
+            if mark and not mark.group(1).strip(" \t>") and mark.group(1).count(">") == prefix.count(">") and (
+                    mark.group(2).startswith(run) and not mark.group(3).strip()):
+                fence = None
+        elif mark and (mark.group(2)[0] == "~" or "`" not in mark.group(3)):
+            line_is_code = True
+            prefix = re.sub(r"[^\s>]", " ", mark.group(1)).expandtabs(4)
+            in_list = in_list or bool(mark.group(1).strip(" \t>"))
+            if len(prefix) > 3 and ">" not in prefix and not in_list:
+                certain = False  # indented this far, it is text about a fence rather than one
+            fence = (prefix, mark.group(2))
+        elif re.match(r"[ \t>]*(?:[-*+]|\d{1,9}[.)])[ \t]", line):
+            in_list = True
+        if chunks and chunks[-1][0] == line_is_code:
+            chunks[-1][1].append(line)
+        else:
+            chunks.append((line_is_code, [line]))
+    return [(is_code, "\n".join(lines)) for is_code, lines in chunks], fence, certain
+
+
+def safe_prose(text):
+    """TEXT outside a code block, with @mentions and HTML disarmed except inside `code`."""
+    parts = re.split(r"((?<![\\`])(`+)(?!`)(?:(?!\n[ \t]*\n).)*?(?<!`)\2(?!`))", text, flags=re.S)
+    parts = [part for index, part in enumerate(parts) if index % 3 != 2]  # drop the backticks' own group
+    # HTML could fold or drop what follows it. Links such as <https://example.com> stay.
+    return "".join(part if index % 2 else re.sub(r"<(?=[!?/a-zA-Z])(?!https?:|mailto:)", "&lt;", re.sub(
+        r"(?<![A-Za-z0-9])@(?=\w)", "@\u200b", part)) for index, part in enumerate(parts))
 
 
 def safe_markdown(text):
     """Codex's text, unable to notify anyone, to pass for a machine-read marker, or to hide what follows it."""
-    text = fences_closed(without_home(text).replace("<!--", "&lt;!--").strip())
-    # Odd parts are code, where @ notifies nobody: fenced blocks, then inline spans.
-    parts = re.split(r"(^[ \t]*```[^\n`]*\n.*?(?:^[ \t]*```|\Z)|`[^`\n]+`)", text, flags=re.S | re.M)
-    # Elsewhere, "<?" and "<!" would start HTML that GitHub drops, with the text after it.
-    return "".join(part if index % 2 else re.sub(r"<(?=[!?])", "&lt;", re.sub(
-        r"(?<![A-Za-z0-9])@(?=\w)", "@\u200b", part)) for index, part in enumerate(parts))
+    text = re.sub(r"\A(?:[ \t]*\n)+", "", without_home(text).replace("<!--", "&lt;!--").rstrip())
+    chunks, fence, certain = split_code(text)
+    if fence or not certain:
+        # Its code blocks do not close cleanly, so show all of it as written, in one that does.
+        run = "`" * max([3] + [len(ticks) + 1 for ticks in re.findall(r"`+", text)])
+        return "%stext\n%s\n%s" % (run, text, run)
+    return "\n".join(chunk if is_code else safe_prose(chunk) for is_code, chunk in chunks)
 
 
 def clipped(text, limit):
     if limit is None or len(text) <= limit:
         return text
-    return fences_closed(text[:limit].rstrip()) + (
+    text = text[:limit].rstrip()
+    fence = split_code(text)[1]
+    return text + ("\n" + "".join(fence) if fence else "") + (
         "\n\n*(Cut here: too long for GitHub. The full text is saved on the machine that ran it.)*")
 
 
@@ -2181,7 +2239,8 @@ def render_review(job, review, shown, limit=PR_BODY_MAX):
     inline, listed = [], []
     for finding in review["findings"]:
         path, line, side = finding.get("path"), finding.get("line"), finding.get("side")
-        title = "**%s: %s**" % (finding["severity"], " ".join(safe_markdown(finding["title"]).split()))
+        title = "**%s: %s**" % (finding["severity"], safe_prose(
+            " ".join(without_home(finding["title"]).replace("<!--", "&lt;!--").split())))
         text = safe_markdown(finding["body"])
         if path and isinstance(line, int) and not isinstance(line, bool) and line in (shown or {}).get((path, side), ()):
             inline.append({"path": path, "line": line, "side": side, "body": clipped(title + "\n\n" + text, limit)})
@@ -2247,10 +2306,23 @@ def send_review(job, body, comments):
 def not_postable(job):
     """Checked right before every post. Records why the review must not be posted and returns the exit
     code, or returns None."""
+    if job.get("unconfirmed"):
+        # An earlier run's review of this head may have turned up while this one was being written.
+        reviews = list_github_reviews(job["host"], job["owner"], job["repo"], job["number"])
+        if reviews is None:
+            job.update(result="verification_unavailable", failure_note="an earlier review of this head was never "
+                       "confirmed, and GitHub's review list could not be read to see whether it was posted, so this "
+                       "one was not posted")
+            return 4
+        late = late_review(job["unconfirmed"], reviews, job)
+        if late:
+            job.update(result="not_published", failure_note="an earlier review of this head did reach GitHub (%s), so "
+                       "this one was not posted" % late[1]["url"])
+            return EXIT_NOT_PUBLISHED
     try:
-        pr = lookup_pr(job["url"])
+        pr = lookup_live_pr(job, [job])  # last, so that nothing slow comes between it and the post
     except OperationError:
-        job.update(result="verification_unavailable", failure_note="the live PR head could not be read to confirm the "
+        job.update(result="verification_unavailable", failure_note="the live PR could not be read to confirm the "
                    "review is still current, so it was not posted")
         return 4
     job["live_head_sha"] = pr["head_sha"]
@@ -2266,28 +2338,15 @@ def not_postable(job):
     if problem:
         job.update(result="tier_raised", failure_note=problem + ". It was not posted")
         return 4
-    if job.get("unconfirmed"):
-        # An earlier run's review of this head may have turned up while this one was being written.
-        reviews = list_github_reviews(job["host"], job["owner"], job["repo"], job["number"])
-        if reviews is None:
-            job.update(result="verification_unavailable", failure_note="an earlier review of this head was never "
-                       "confirmed, and GitHub's review list could not be read to see whether it was posted, so this "
-                       "one was not posted")
-            return 4
-        late = late_review(job["unconfirmed"], reviews, job)
-        if late:
-            job.update(result="not_published", failure_note="an earlier review of this head did reach GitHub (%s), so "
-                       "this one was not posted" % late[1]["url"])
-            return EXIT_NOT_PUBLISHED
     return None
 
 
 def post_review(job, prefix, review, shown):
     """Post the review and record what is known about it. Returns the job's exit code."""
+    body, comments = render_review(job, review, shown)
     refused = not_postable(job)
     if refused is not None:
         return refused
-    body, comments = render_review(job, review, shown)
     # Recorded first: if this process dies now, the next one must look before it asks for another review.
     job["post_started"] = utc_now()
     write_state(prefix + ".json", job, private_dir=False)
@@ -2365,7 +2424,7 @@ def job_pid_running(prefix):
     # A recycled PID is not the job: trust it only while its command names this job.
     command = run_quiet(["ps", "-o", "command=", "-p", str(pid)])
     if command is None:
-        return pid, sys.platform.startswith("win")
+        return pid, pid_alive(pid)  # alive, but ps cannot name it: never start a second job on a guess
     return pid, "--run-job" in command and prefix in command
 
 
@@ -2391,11 +2450,13 @@ CHECK_FIRST = "check the PR before posting anything: an unconfirmed review may s
 
 
 def codex_job_summary(prefix):
-    # The job writes its record, then its exit line, then exits, so read in the reverse order:
+    # The job writes its final record, then its exit line, then exits, so read in the reverse order:
     # a live check before an absent exit line, and an exit line before the record it vouches for.
     pid, alive = job_pid_running(prefix)
     code = log_exit_code(prefix)
     job = read_job(prefix)
+    if not job.get("finished_at") and job.get("result") != "failed_to_start":
+        code = None  # Codex's own output shares the log, and may hold such a line
     if code is None and not alive and job.get("finished_at"):
         code = job.get("exit_code")  # it died between its final record and its exit line
     if code is not None:
@@ -2507,7 +2568,15 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
         # GitHub may have accepted the review after all, so look again rather than leave this head stuck.
         runs = unconfirmed_runs(job, summary["expected_head_sha"], prefix)
         reviews = list_github_reviews(host, owner, repo, number) if runs else []
-        late = late_review(runs, reviews, {"tier": job.get("tier")})
+        wanted = {"tier": job.get("tier")}
+        late = late_review(runs, reviews, wanted)
+        if late and len(runs) > 1:
+            # Prefer one that also counts for the PR as it is now, which is the one a new start looks for.
+            try:
+                pr = lookup_live_pr(job, runs)
+                late = late_review(runs, reviews, dict(pr, tier=higher_tier(job.get("tier"), pr["tier"]))) or late
+            except OperationError:
+                pass  # reported below, where the live PR is read again
         if reviews is None and summary["result"] == "not_published":
             code = 4
             summary.update(result="verification_unavailable", failure_note="publication unknown: GitHub's review list "
@@ -2526,7 +2595,7 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
     if summary["status"] == "finished" and summary["result"] == "reviewed":
         # A review counts only for the head it examined, so check the live head every time it is reported.
         try:
-            pr = lookup_pr(summary["pr_url"])
+            pr = lookup_live_pr(dict(read_job(prefix), url=summary["pr_url"]), [job])
         except OperationError:
             pr = None
         if pr is None:
@@ -2582,7 +2651,7 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
             os.close(lock)
 
 
-UNCONFIRMED_KEYS = ("run_id", "review_marker", "expected_head_sha", "tier", "tier_unclear", "base_ref",
+UNCONFIRMED_KEYS = ("run_id", "review_marker", "expected_head_sha", "tier", "tier_unclear", "base_ref", "base_sha", "merge_base",
                     "requested_model", "codex_thread_id",
                     "codex_model", "codex_effort", "saved_message")
 
@@ -2591,7 +2660,7 @@ def may_have_posted(job):
     """True when JOB may have put a review on GitHub. Before this helper posted reviews, Codex did,
     at any time once it had started."""
     return bool(job.get("post_started") or (job.get("posted_by") is None and (
-        job.get("reviewer_started") or job.get("codex_thread_id"))))
+        job.get("reviewer_started") or job.get("codex_pid") or job.get("codex_thread_id"))))
 
 
 def unconfirmed_runs(job, head, prefix):
@@ -2629,7 +2698,8 @@ def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier):
     late = late_review(runs, reviews, pr)
     if late:
         raise OperationError("the last review of this head did reach GitHub: %s. No second review was started; %s"
-                             % (late[1]["url"], "--status now counts it" if late_review(runs, reviews, {"tier": last_tier}) else
+                             % (late[1]["url"], "--status now counts it" if late_review(
+                                 runs, reviews, dict(pr, tier=higher_tier(last_tier, pr["tier"]))) else
                                 "it is enough for this PR's tier, but the last request was %s, so pass --tier %s "
                                 "if this PR still needs that review" % (last_tier, last_tier)))
 
@@ -2655,6 +2725,15 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
             existing["duplicate_suppressed"] = True
             emit(existing, render_codex_job(existing) + "\nDuplicate launch suppressed.", as_json)
             return 0
+        if existing and existing["status"] == "finished" and existing["result"] == "reviewed" and (
+                existing["expected_head_sha"] == pr["head_sha"]):
+            last = read_job(pointer["job"])
+            live = dict(lookup_live_pr(last, [last]), tier=pr["tier"])
+            if live["head_sha"] == pr["head_sha"] and not base_problem(last, live) and not tier_problem(last, live):
+                existing["duplicate_suppressed"] = True
+                emit(existing, render_codex_job(existing) + "\nThis head already has that review, so no other was "
+                     "started.", as_json)
+                return 0
         if existing and existing.get("orphan_codex_pid"):
             raise OperationError("the last review job was interrupted, but its Codex process (pid %s) is still "
                                  "running; stop it or let it finish before starting another review" % existing["orphan_codex_pid"])
@@ -2662,6 +2741,9 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         # A killed job cannot remove its copy of the PR's context.
         shutil.rmtree(pointer["job"] + ".context", ignore_errors=True)
     earlier = unconfirmed_runs(read_job(pointer["job"]), pr["head_sha"], pointer["job"]) if existing else []
+    if earlier:
+        pr = dict(lookup_live_pr({"url": url, "host": host, "owner": owner, "repo": repo}, earlier),
+                  head_sha=pr["head_sha"], tier=pr["tier"])
     refuse_if_published_late(host, owner, repo, number, earlier, pr, existing["tier"] if existing else None)
     check_gh_login(host)  # fail now, not after the review is written
     title = clean_title(title_override) if title_override is not None else pr["title"]
@@ -2814,7 +2896,14 @@ def codex_review_and_post(job, prefix, context):
     check_codex_login(binary)
     isolation, disabled = codex_pr_args(binary, model, effort)
     base_ref, base, missing = write_context(job, context)
-    job.update(disabled_features=disabled, requested_model=model, base_ref=base_ref, base_sha=base, context_missing=missing,
+    merge_base = run_quiet(["git", "merge-base", base, expected], cwd=job["folder"])
+    # Read now, so that a checkout without the needed history or files fails before Codex runs.
+    shown = diff_lines(job["folder"], base, expected) if merge_base else None
+    if shown is None:
+        raise OperationError("the checkout %s cannot show the PR's changes (a shallow clone lacks the history they "
+                             "need). Nothing was reviewed" % job["folder"])
+    job.update(disabled_features=disabled, requested_model=model, base_ref=base_ref, base_sha=base, merge_base=merge_base,
+               context_missing=missing,
                codex_version=run_quiet([binary, "--version"], env=codex_pr_env()))
     result_path = prefix + ".result.json"
     prompt = build_headless_prompt(job, base, context, missing)
@@ -2889,11 +2978,10 @@ def codex_review_and_post(job, prefix, context):
                        job["tier"], model, effort, "%s at %s" % (job["codex_model"], job["codex_effort"])
                        if models else "nothing"))
         return 4
-    if holds_credential(json.dumps(review, ensure_ascii=False).replace("\\n", "\n"), job["host"]):
-        job.update(result="failed", failure_note="the review contains what looks like a credential, so it was not "
-                   "posted; read the saved review before sharing any of it")
+    if holds_credential(review, job["host"]):
+        job.update(result="credential_found", failure_note="the review contains what looks like a credential, so it was "
+                   "not posted. Do not repeat the saved text anywhere; tell the user which file to look at")
         return 4
-    shown = diff_lines(job["folder"], base, expected)
     return post_review(job, prefix, review, shown)
 
 

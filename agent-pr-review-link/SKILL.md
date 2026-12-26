@@ -63,14 +63,16 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      `--tier`.
    - 3: the app could not be opened, and the output still carries the link.
    - 5: Codex is not logged in with ChatGPT.
-   - 6: the head moved, or the PR was retargeted to another branch.
+   - 6: the head moved, the PR was retargeted to another branch, or it now
+     branches from its target at another commit.
    - 7: the review is finished but not on GitHub: GitHub refused it, or it was
      sent and does not appear.
    - 8: the background job failed to start.
    - 4: any other operational failure, including a failed or timed-out Codex
      run, no Codex CLI that supports the tier's model, `wrong_model` (Codex's
      session record does not show the required model and effort, so nothing was
-     posted), `tier_raised` (the PR's tier was raised, or its tier line became
+     posted), `credential_found` (the review holds what looks like a credential,
+     so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line became
      unclear, after the review started), or `verification_unavailable` (GitHub
      could not be read; the note says whether the review was sent). Also a refused start: a lower-tier review of this
      head is still running, or the last review did reach GitHub, in which case
@@ -78,8 +80,10 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
 
    If a finished review was not posted, or could not be confirmed on GitHub, the
    status names the file with the whole review. If the note says to check the PR,
-   do that first, because the review may have been accepted. Show the user the saved text, but never post it
-   as a review from the authoring session; it does not count as published.
+   do that first, because the review may have been accepted. Show the user the saved
+   text, but never post it as a review from the authoring session; it does not
+   count as published. The exception is `credential_found`: do not open, quote or
+   summarize the saved text. Tell the user which file holds it.
 
    The job's log ends with `exit=<code>`.
 
