@@ -54,7 +54,9 @@ The PR description must state the tier on exactly one line that says nothing els
 A -, * or + bullet, bold or code marks, a final period, and the PR template's
 "(routine / substantial / high-stakes)" before the colon are fine. Any reason goes on
 another line. No other wording is interpreted: without that line, or with a second
-line that looks like one, the helper refuses to start, whatever --tier says.
+line that looks like one, the helper refuses to start, whatever --tier says. Below
+high-stakes, it also refuses when the word "tier" comes with, or just before, a higher
+tier's name, or on one line with TBD, TBC or undecided.
 --tier can only raise the tier. If the description's tier is raised, or stops being
 clear, during or after the review, a review at a lower tier no longer counts (tier_raised).
 
@@ -236,10 +238,11 @@ TIER_LINE_RE = re.compile(r"^ {0,3}(?:[-+*] +)?M*tierM*(?: \(routine / substanti
                           r"(routine|substantial|high-stakes)M*(?:\.M*)? *$".replace("M", "[*_`]"), re.I | re.A)
 # A line that starts as a tier line does. A second one, or one in another form, stops the review until it is fixed.
 TIER_LABEL_RE = re.compile(r"(?:(?:review|risk)[ -])?tier(?: ?\([^()]*\))? ?(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)"
-                           r"|(?=(?:routine|substantial|high.?stakes|tbd)\b))", re.I)
-# What may say that the tier is really higher than each of these. Nothing is above high-stakes.
-TIER_ABOVE_RE = {"routine": re.compile(r"\b(?:substantial|high.?stakes|tbd|undecided)\b", re.I),
-                 "substantial": re.compile(r"\b(?:high.?stakes|tbd|undecided)\b", re.I)}
+                           r"|(?=(?:routine|substantial|high\W{0,3}stakes|tbd)\b))", re.I)
+# The names of the tiers above each of these. Nothing is above high-stakes.
+TIER_ABOVE_RE = {"routine": re.compile(r"\b(?:substantial|high\W{0,3}stakes)\b", re.I),
+                 "substantial": re.compile(r"\bhigh\W{0,3}stakes\b", re.I)}
+TIER_OPEN_RE = re.compile(r"\b(?:tbd|tbc|undecided)\b", re.I)
 TIER_LINE_HELP = ("give the PR description exactly one line that says only `Tier: routine`, `Tier: substantial` or "
                   "`Tier: high-stakes`, with any reason on another line")
 # The effort, and the models in order of preference, for each tier. Never the CLI's own default,
@@ -434,8 +437,10 @@ def read_pause(seconds):
 
 def plain_text(line):
     """LINE without its Markdown marks, HTML tags, invisible characters or unusual spaces."""
-    line = re.sub(r"<!--(?:(?!<!--).)*?-->", "", line)  # a PR template's note, which GitHub does not show
-    text = re.sub(r"</?[a-z][^<>]*>|[*_`~]+", "", line, flags=re.I)
+    if re.match(r"\s*<!--(?!-?>)(?:(?!-->).)*-->\s*$", line):
+        return ""  # a PR template's note, which GitHub does not show
+    text = re.sub(r"</?[a-z][^<>]*>", " ", re.sub(r"\\(?=[^\w\s])", "", line), flags=re.I)  # <br> parts two words
+    text = re.sub(r"[*_`~]+", "", text)
     text = re.sub(r"&#?\w{1,10};", lambda match: html.unescape(match.group()), text)  # it fails on a very long number
     text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
     # A ticked box comes first, or its bracket would be taken for punctuation and leave "x]" behind.
@@ -449,11 +454,11 @@ def ends_hidden(lines):
         if not comment:
             mark = re.match(r"([ \t>]*)((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$", line)
             if mark:
-                # A block ends only at the quote depth it began at, and no more than three spaces further in.
+                # A block ends only at the quote depth it began at, and no further in than its container may allow.
                 quotes, column = mark.group(1).count(">"), len(mark.group(1).split(">")[-1] + mark.group(2))
             if fence:
                 if mark and not mark.group(2) and not mark.group(4).strip() and (
-                        mark.group(3).startswith(fence[0]) and quotes == fence[1] and column <= fence[2] + 3):
+                        mark.group(3).startswith(fence[0]) and quotes == fence[1] and column <= max(3, fence[2])):
                     fence = None
                 continue
             if mark and not (mark.group(3)[0] == "`" and "`" in mark.group(4)):
@@ -471,7 +476,7 @@ def pr_body_tier(body):
     Exactly one line may state it, in the form TIER_LINE_RE gives. Nothing is worked out from any other
     wording: people word this in too many ways to read them all safely. So a second line that starts like
     one is a problem even when both agree, and so is the word "tier" on the same line as a higher tier's
-    name, or on the line of text before it. Quotes, code blocks and longer comments count too."""
+    name, or just before it: on the line above, or above its list of boxes or table. Quotes, code blocks and longer comments count too."""
     lines = [(index, line, plain_text(line)) for index, line in enumerate((body or "").splitlines())]
     lines = [entry for entry in lines if entry[2]]
     labels = [entry for entry in lines if TIER_LABEL_RE.match(entry[2])]
@@ -487,12 +492,26 @@ def pr_body_tier(body):
     if ends_hidden((body or "").splitlines()[:index]):
         return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
     tier = stated.group(1).lower()
-    others = [entry for entry in lines if entry[0] != index]
-    for (_, line, text), (_, _, following) in zip(others, others[1:] + [(0, "", "")]):
-        word = re.search(r"\btiers?\b", text, re.I)
-        if word and tier in TIER_ABOVE_RE and TIER_ABOVE_RE[tier].search(text + " " + following):
-            return None, ("it says %s, but another line mentions a tier together with a higher one, so correct the tier "
-                          "line or reword the other: %s" % (tier, json.dumps(one_line(line, 120))))
+    above = TIER_ABOVE_RE.get(tier)
+    source, listed = None, False  # the last line about a tier, while it still applies, and whether its list has begun
+    for number, line, text in lines:
+        box = re.match(r"[\s>]*(?:[-*+]|\d+[.)])\s+\[([ xX])\]", line)
+        row = bool(box) or line.lstrip(" >").startswith("|")
+        if number == index:
+            continue
+        if re.search(r"\btiers?\b", text, re.I):
+            source = line
+        elif listed and not row:
+            source = None
+        elif box and box.group(1) == " ":
+            listed = True
+            continue
+        if above and source and (above.search(text) or source is line and TIER_OPEN_RE.search(text)):
+            return None, ("it says %s, but another line mentions a tier together with a higher or open one, so correct the tier "
+                          "line or reword the other: %s" % (tier, json.dumps(one_line(source, 120))))
+        if source is not line and not row:
+            source = None
+        listed = row
     return tier, None
 
 

@@ -34,7 +34,8 @@ rather than adding a second one.
 
 `agent-pr-review-link codex` interprets no other wording. It refuses to start without this line, or
 with a second one that looks like it. If the line says less than high-stakes, it also refuses when
-the word "tier" appears with the name of a higher tier, on the same line or the one before it.
+the word "tier" comes with the name of a higher tier, on the same line or just above it, its list
+of boxes, or its table, and when a line has "tier" and TBD, TBC, or undecided.
 
 ## What each tier requires
 
