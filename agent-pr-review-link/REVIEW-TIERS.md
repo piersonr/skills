@@ -174,8 +174,8 @@ A cross-lineage review is published as the reviewer's own words, by one of two r
 - **The launcher that ran the reviewer** (`agent-pr-review-link`), when the reviewer
   has no way to post. The launcher is a fixed program, not an agent. It posts the
   reviewer's text without choosing, dropping or rewording findings; it only arranges
-  them, disarms @mentions and HTML, shows text whose code blocks do not close as
-  written, writes the user's home directory as `~`, and cuts text too long for
+  them, disarms @mentions and HTML with invisible characters, shows text whose code
+  blocks are not cleanly closed as written, writes the user's home directory as `~`, and cuts text too long for
   GitHub. A review that holds a credential is not posted at all. It
   labels the review with the reviewer's lineage, model, effort and reviewed head, says
   that it did the posting, and posts only while that head is live.
@@ -200,10 +200,12 @@ exists, request the review through the reviewing lineage's own CLI:
 - **Claude-authored PR → Codex review:** `agent-pr-review-link codex <full-pr-url>`,
   run from the PR's checkout, starts a headless Codex review in the background
   on the user's ChatGPT login, never an API key. Codex reviews the exact head
-  resolved at launch, with a read-only filesystem, no network and no GitHub
-  token; the launcher posts the review. Codex can still read other local files,
-  so the launcher refuses to post text that holds a credential in a known format.
-  A credential in any other format would not be recognized.
+  resolved at launch, with nothing writable, no network and no GitHub token; the
+  launcher posts the review. Codex can read the repository's git data, the PR context
+  saved for it and system files, but not the checkout's working files or the rest of
+  the user's home. The launcher also refuses to post text that holds a credential in
+  a known format; one in the repository's history in any other format would not be
+  recognized.
   The tier, from the PR description or `--tier`, whichever is higher, sets the
   model: GPT-6.1 Terra at medium effort for routine, GPT-6.2 Sol at high effort
   for substantial (GPT-6.1 Sol on an older Codex CLI), and GPT-6.3 Astra at high
@@ -211,7 +213,7 @@ exists, request the review through the reviewing lineage's own CLI:
   `agent-pr-review-link codex --status --json <full-pr-url>`: only a `finished`
   job with result `reviewed` counts. A job that reports `head_moved`,
   `stale_head`, `base_changed`, `verification_unavailable`, `not_published`,
-  `wrong_model`, `credential_found`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
+  `wrong_model`, `credential_found`, `incomplete_review`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
   review of the current head.
   `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,
@@ -227,5 +229,5 @@ without implying the pull request itself failed.
 | Reviewer CLI unavailable | For local preflight only, use the human-judgment exception above and its PR record requirements. Required post-PR review remains unmet until completed |
 | Reviewer CLI signed out (for Codex, also an API-key login instead of ChatGPT) | Restore normal authenticated access through supported recovery, then retry; a sign-out alone does not qualify for the preflight exception |
 | Run failed, timed out, or its supervisor died | Read its captured output, fix the cause, start a new run |
-| Completed but unpublished, or not verifiable | Treat it as not reviewed; check the PR for a review that arrived late, read the reviewer's saved message for its findings, check the review target and head, then retry |
+| Completed but unpublished, or not verifiable | Treat it as not reviewed; check the PR for a review that arrived late, read the reviewer's saved message for its findings if it was cleared of credentials, check the review target and head, then retry |
 | Stale head | Delta or full re-review of the new head, as above |

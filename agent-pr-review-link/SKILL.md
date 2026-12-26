@@ -35,14 +35,18 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      are woken when it ends. `--status [--json]` reports `running`, `finished`
      (with the result and the review URL) or `interrupted`.
      The reviewer runs `codex exec` on the ChatGPT login. It never uses an API
-     key, and it never runs in CI. It has a read-only filesystem, no network and
-     no GitHub token. It can still read other local files, so the helper refuses
-     to post a review that holds a credential in a known format. It reviews the
-     head resolved when the job started, using PR context the helper saves for
-     it, and returns its findings. The helper then posts them as one COMMENT
+     key, and it never runs in CI. It can write nothing, and it has no network and
+     no GitHub token. It can read the repository's git data, the PR context the
+     helper saves for it, and system files, but not the checkout's working files
+     or the rest of your home. The helper tests that before each review, and
+     refuses to post a review that holds a credential in a known format. The
+     reviewer follows the base commit's `AGENTS.md`, reviews the head resolved
+     when the job started, and returns its findings. The helper then posts them as one COMMENT
      review, labelled as Codex's, with the user's `gh` login. It does not use the
      repository's own review publisher. For a
-     re-review after fixes, run it again on the new head.
+     re-review after fixes, run it again on the new head. A head that already has
+     a good enough review gets no second one; pass `--again` only if the user asks
+     for another.
      The tier sets the model: GPT-6.1 Terra at medium effort for routine, GPT-6.2
      Sol at high effort for substantial (GPT-6.1 Sol on an older Codex CLI), and
      GPT-6.3 Astra at high effort for high-stakes. The job reads the tier from the PR description's `Tier:` line, or from
@@ -65,27 +69,29 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
    - 5: Codex is not logged in with ChatGPT.
    - 6: the head moved, the PR was retargeted to another branch, or it now
      branches from its target at another commit.
-   - 7: the review is finished but not on GitHub: GitHub refused it, or it was
-     sent and does not appear.
+   - 7: the review is finished but not on GitHub: GitHub refused it, it was sent
+     and does not appear, or it has too many findings to fit.
    - 8: the background job failed to start.
    - 4: any other operational failure, including a failed or timed-out Codex
      run, no Codex CLI that supports the tier's model, `wrong_model` (Codex's
      session record does not show the required model and effort, so nothing was
      posted), `credential_found` (the review holds what looks like a credential,
-     so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line became
+     so nothing was posted), `incomplete_review` (Codex could not review the whole
+     change, so nothing was posted), `tier_raised` (the PR's tier was raised, or its tier line became
      unclear, after the review started), or `verification_unavailable` (GitHub
      could not be read; the note says whether the review was sent). Also a refused start: a lower-tier review of this
-     head is still running, or the last review did reach GitHub, in which case
-     `--status` now counts it.
+     head is still running, a killed job's review may still arrive, or an earlier
+     review did reach GitHub, in which case `--status` now counts it.
 
    If a finished review was not posted, or could not be confirmed on GitHub, the
    status names the file with the whole review. If the note says to check the PR,
-   do that first, because the review may have been accepted. Show the user the saved
-   text, but never post it as a review from the authoring session; it does not
-   count as published. The exception is `credential_found`: do not open, quote or
-   summarize the saved text. Tell the user which file holds it.
+   do that first, because the review may have been accepted. Never post the
+   saved text as a review from the authoring session; it does not count as
+   published. Show it to the user only if `saved_message_screened` is true, which
+   means it was checked for credentials. Otherwise do not open, quote or summarize
+   it: tell the user which file holds it.
 
-   The job's log ends with `exit=<code>`.
+   The job's log ends with `exit=<code>`, unless the job was killed.
 
 Pass the full PR URL exactly as GitHub returned it; it is the only source of
 repository identity. Run the helper from the PR's checkout.
