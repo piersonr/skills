@@ -52,7 +52,8 @@ and supported recovery without inventing routine approval boundaries.
 
 Normal evidence records reviewer identity and declared lineage, base/head, completed
 review and findings/dispositions, deferred risks, and required CI on the candidate.
-Published reviews must be posted by the reviewer and linked to the reviewed head.
+Published reviews must be posted by the reviewer, or by the launcher that ran it (see
+"Publication stays with the reviewer"), and linked to the reviewed head.
 Use existing helper records rather than duplicate state ledgers. Comparative reviewer
 statistics, including accepted-unique counts, are optional for explicitly requested
 experiments; they are not publication or merge gates.
@@ -167,9 +168,23 @@ published review only when it is attached to the expected head commit.
 
 ## Publication stays with the reviewer
 
-A cross-lineage review is published by the reviewing agent, in its own session, so
-that attribution is the reviewer's. Never have the authoring session post another
-lineage's findings as a review.
+A cross-lineage review is published as the reviewer's own words, by one of two routes:
+
+- **The reviewing agent**, in its own session.
+- **The launcher that ran the reviewer** (`agent-pr-review-link`), when the reviewer
+  has no way to post. The launcher is a fixed program, not an agent. It posts the
+  reviewer's text without choosing, dropping or rewording findings; it only arranges
+  them, disarms @mentions and HTML with invisible characters, shows text whose code
+  blocks are not cleanly closed as written, writes the user's home directory as `~`, and cuts text too long for
+  GitHub. A review that holds a credential is not posted at all. It
+  labels the review with the reviewer's lineage, model, effort and reviewed head, says
+  that it did the posting, and posts only while that head is live. After the target branch gains commits, it still
+  counts the review if the PR branches from the same commit, because the PR's diff is
+  then unchanged.
+
+Never have the authoring session post another lineage's findings as a review, edit
+them, or post a review the launcher saved but did not publish. Starting the launcher
+from the authoring session is fine: that session never handles the findings.
 
 Request a post-PR cross-lineage review for every substantial or high-stakes PR,
 and for a routine PR only when the user explicitly asks. The tier requirement is
@@ -186,13 +201,24 @@ exists, request the review through the reviewing lineage's own CLI:
   `--follow-up` requests an exact-head re-review after fixes.
 - **Claude-authored PR → Codex review:** `agent-pr-review-link codex <full-pr-url>`,
   run from the PR's checkout, starts a headless Codex review in the background
-  on the user's ChatGPT login, never an API key. Its filesystem is read-only, it
-  reviews the exact head resolved at launch, and it publishes its own review in
-  its own session. Its GitHub token can write, so only its instructions keep it
-  to that one review. Verify it with `agent-pr-review-link codex --status --json
-  <full-pr-url>`: only a `finished` job with result `reviewed` counts. A job
-  that reports `head_moved`, `stale_head`, `verification_unavailable`,
-  `not_published`, `failed` or `interrupted` is not a review of the current head. `--interactive` is the opt-out. It opens the Codex app with the request
+  on the user's ChatGPT login, never an API key. Codex reviews the exact head
+  resolved at launch, with nothing writable, no network and no GitHub token; the
+  launcher posts the review. Codex can read everything the repository has stored
+  (stashed and unpushed work too), the PR context saved for it and system files, but not the checkout's working files or git
+  settings, or the rest of the user's home. macOS still lets it see other running
+  programs' environment variables. The launcher also refuses to post text that holds a credential in
+  a known format; one in the repository's history in any other format would not be
+  recognized.
+  The tier, from the PR description or `--tier`, whichever is higher, sets the
+  model: GPT-6.1 Terra at medium effort for routine, GPT-6.2 Sol at high effort
+  for substantial (GPT-6.1 Sol on an older Codex CLI), and GPT-6.3 Astra at high
+  effort for high-stakes. Verify it with
+  `agent-pr-review-link codex --status --json <full-pr-url>`: only a `finished`
+  job with result `reviewed` counts. A job that reports `head_moved`,
+  `stale_head`, `base_changed`, `verification_unavailable`, `not_published`,
+  `wrong_model`, `credential_found`, `incomplete_review`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
+  review of the current head.
+  `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,
   unsent request is not a review.
 
@@ -206,5 +232,5 @@ without implying the pull request itself failed.
 | Reviewer CLI unavailable | For local preflight only, use the human-judgment exception above and its PR record requirements. Required post-PR review remains unmet until completed |
 | Reviewer CLI signed out (for Codex, also an API-key login instead of ChatGPT) | Restore normal authenticated access through supported recovery, then retry; a sign-out alone does not qualify for the preflight exception |
 | Run failed, timed out, or its supervisor died | Read its captured output, fix the cause, start a new run |
-| Completed but unpublished, or not verifiable | Treat it as not reviewed; check the review target and head, then retry |
+| Completed but unpublished, or not verifiable | Treat it as not reviewed; check the PR for a review that arrived late, read the reviewer's saved message for its findings if it was cleared of credentials, check the review target and head, then retry |
 | Stale head | Delta or full re-review of the new head, as above |

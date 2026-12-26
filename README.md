@@ -143,18 +143,24 @@ automatic Claude modes also need Claude Code.
 The default Codex PR review needs a current Codex CLI (`codex`) signed in with
 ChatGPT. It refuses to start with an API-key login, and it never runs in CI. It
 runs as a background job, with its log and PID under `~/.local/state/agent-jobs/`.
-The reviewer publishes its own review on the PR. Its filesystem is read-only, but
-it publishes with your `gh` token, which can also push or merge; only its
-instructions keep it to one review.
+Codex can write nothing, and has no network and no GitHub token. It can read the
+repository's stored history (stashed and unpushed work too) and system files, but not the
+checkout's working files (such as an ignored `.env`) or git settings, or the rest of your
+home. Before each review, the helper tests that this sandbox is on and hides your files.
+
+macOS still lets Codex see other running programs' environment variables. The helper does
+not check for that, so don't request a review of a stranger's PR while a secret is exported
+in some session. It does refuse to post a review that holds a credential in a known format.
+The helper posts the review on the PR with your `gh` login, labelled as Codex's.
 
 The `--interactive` handoff needs the Codex desktop app. The automatic Codex QA
 modes need the signed-in CLI as well.
 
-Codex runs start without your Codex configuration, so they use the CLI's default
-model. A PR review keeps only your trusted hook approvals, read with Python 3.11's
-`tomllib`. That lets a hook-based publisher identify the session. On Python 3.10
-those hooks do not run, so a publisher that needs them refuses, and the job
-reports `not_published`.
+Codex runs start without your Codex configuration. A PR review names its own model
+for each review tier; a QA review uses the CLI's default. Substantial reviews use
+GPT-6.2 Sol and high-stakes reviews GPT-6.3 Astra, which need the Codex CLI inside a
+current ChatGPT app, or codex 0.180.0 or newer. An older CLI, from 0.159.0, falls back to GPT-6.1
+Sol for a substantial review and refuses a high-stakes one.
 
 ```bash
 git clone https://github.com/piersonr/skills.git
