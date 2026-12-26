@@ -2018,7 +2018,7 @@ class CodexHeadlessTests(unittest.TestCase):
         with mock.patch.object(helper, "run_quiet", return_value="live-token"):
             for text in ("\tghp_" + "a1" * 18, "\rghp_" + "a1" * 18, "ghp\\_" + "a1" * 18, "\\nghp_" + "a1" * 18,
                          "ghp&#95;" + "a1" * 18, "ghp&#x5f;" + "a1" * 18, "live\\-token", key % "\\n", key % "\\\\n", "from-the-environment", key % "\n> ", "KEY_ghp_" + "a1" * 18, "xghp_" + "a1" * 18,
-                         "Authorization: Basic " + "Ab1" * 8, "https://user:" + "a1" * 10 + "@example.invalid", key % "\r\n", key % "\n", "live-token",
+                         "Authorization: Basic " + "Ab1" * 8, "'authorization' => 'Bearer " + "Abc" * 8, "https://user:" + "a1" * 10 + "@example.invalid", key % "\r\n", key % "\n", "live-token",
                          "npm_" + "a1" * 18, "dop_v1_" + "a1" * 32, "lin_api_" + "a1" * 20, "ASIA" + "A1" * 8):
                 for review in ({"summary": text, "findings": []},
                                {"summary": "s", "findings": [{"title": "t", "body": text, "path": None}]},
@@ -2220,7 +2220,7 @@ class CodexHeadlessTests(unittest.TestCase):
         self.configure({"model": "gpt-other"})
         self.start("--again")
         self.assertEqual(self.wait(4)["result"], "wrong_model")
-        self.assertIn(b"it still counts, though --status shows the failed --again run", self.run_codex().stderr)
+        self.assertIn(b"it still counts, though --status describes the last --again run", self.run_codex().stderr)
 
     def test_a_head_that_comes_back_keeps_its_review(self):
         self.start()
@@ -2383,7 +2383,10 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier: routine / TBD", None), ("Tier: high-stakes (CI pending)", "high-stakes"),
                 ("Tier: substantial (CI pending)", "substantial"), ("Tier: high-stakes, TBD by whom", "high-stakes"),
                 ("- ```markdown\n  Tier: routine + docs\n  ```\n\nTier: high-stakes", "high-stakes"),
-                ("1. ~~~\n   Tier: routine\n   ~~~", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
+                ("1. ~~~\n   Tier: routine\n   ~~~", None), ("Tier: routine\n- ```\n  x\n\nTier: high-stakes", None),
+                ("```diff\n- ```\n  Tier: routine\n```\n\nTier: high-stakes", "high-stakes"),
+                ("Tier: routine (final tier pending)", None), ("Tier: substantial (pending CI)", "substantial"),
+                ("Tier: routine, pending", None), ("Tier: routine; classification is still undecided", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
                 ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
                 ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
                 ("Tier: routine \u2192 TBD", None), ("Tier: routine -> ?", None), ("Tier: routine, then more", "routine"),
@@ -2411,6 +2414,8 @@ class CodexHeadlessTests(unittest.TestCase):
         # Unclear is not the same as absent.
         for body, unclear in (("Tier: substantial \u2192 high-stakes", "substantial \u2192 high-stakes"), ("", None),
                               ("Tier: critical", "critical"), ("Tier: substantial (CI pending)", None),
+                              ("Tier: substantial (pending CI)", None), ("Tier: substantial, pending checks", None),
+                              ("Tier: routine (tier TBD)", "routine (tier TBD)"),
                               ("Tier: routine\n- ```\nTier: high-stakes", "a code block that does not end"), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
                               ("## Tier\n- [x] Substantial\n\nTouches three modules", None), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
                               ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),

@@ -228,7 +228,9 @@ TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|
 TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
 # "routine -> TBD" names no tier yet, whatever it says first.
 TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21ff\u2794-\u27bf]|[-\u2013\u2014]+>"
-                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|pending|undecided)\b)", re.I)
+                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|undecided|pending(?=\W*$|\s+(?:decision|tier|classification)))\b"
+                          # "pending CI" is about something else
+                          r"|.*\b(?:tier|classification)\s+(?:is\s+)?(?:still\s+)?(?:tbd|tbc|undecided|pending)\b)", re.I)
 TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
 NOT_TIER_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
                          r"[ -](?:routine|substantial|high[- ]?stakes)\b", re.I)
@@ -260,7 +262,7 @@ TOOL_DIRS = tuple("%s/%s" % (root, name) for root in ("/opt/homebrew", "/usr/loc
 # may hold one, and the page the review goes to may be public.
 CREDENTIAL_RE = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}"
-    r"|(?i:\bauthorization\b[\"']?\s*[:=]\s*[\"']?(?:basic|bearer|token)\s+(?=\S*\d)[\w.~+/=-]{20})|://[^\s/:@]*:[^\s/@]{16,}@"
+    r"|(?i:\bauthorization\b[\"']?\s*(?:=>|[:=])\s*[\"']?(?:basic|bearer|token)\s+[\w.~+/=-]{20})|://[^\s/:@]*:[^\s/@]{16,}@"
     r"|(?<![A-Za-z0-9])(?:A[KS]IA[0-9A-Z]{16}\b|sk-[A-Za-z0-9_-]{32}|[sr]k_live_[A-Za-z0-9]{20}|xox[abeoprs]-[A-Za-z0-9-]{20}"
     r"|do[opr]_v1_[a-f0-9]{64}|lin_(?:api|oauth)_[A-Za-z0-9]{32}|rt_[\w.-]{40}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10})"
     r"|hooks\.slack\.com/(?:services|workflows)/\w+/\w+|-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s>|+\"',-]*[A-Za-z0-9+/=]{40}")
@@ -434,7 +436,8 @@ def pr_body_tier(body):
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
-        mark = re.match(r"^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
+        # A block may start inside a list, but a list marker never ends one.
+        mark = re.match(r"^[\s>]*(`{3,}|~{3,})(.*)$" if fence else r"^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
         if mark and fence is None:
             fence = mark.group(1)
             continue
@@ -469,7 +472,7 @@ def pr_body_tier(body):
         mentioned += [(match.group(1) or "high-stakes").lower()
                       for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
     if fence:
-        unread.append("a code block that does not end")  # it may hide a declaration
+        named, values = [], ["a code block that does not end"]  # it may hide a declaration, so do not guess
     if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
         return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
     return None, one_line("; ".join(values or unread), 10 ** 6) or None
@@ -2832,7 +2835,7 @@ def refuse_if_published_late(host, owner, repo, number, runs, pr, last_tier, rep
     late = late_review(runs, reviews, pr)
     if late:
         raise OperationError("an earlier review of this head did reach GitHub: %s. No second review was started; %s"
-                             % (late[1]["url"], "it still counts, though --status shows the failed --again run" if repeat else
+                             % (late[1]["url"], "it still counts, though --status describes the last --again run" if repeat else
                                 "--status now counts it" if late_review(
                                  runs, reviews, dict(pr, tier=higher_tier(last_tier, pr["tier"]))) else
                                 "it is enough for this PR's tier, but the last request was %s, so pass --tier %s "
