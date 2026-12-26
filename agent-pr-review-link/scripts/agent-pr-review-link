@@ -432,7 +432,7 @@ def pr_body_tier(body):
     so a review does not start until the caller names the tier. That includes a line that
     names one tier and also mentions a higher one. Comments, code blocks, quotes and
     unticked boxes are not declarations."""
-    named, mentioned, values, unread, fence, heading = [], [], [], [], None, None
+    named, mentioned, values, unread, fence, heading, blank = [], [], [], [], None, None, False
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
     for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
@@ -455,14 +455,22 @@ def pr_body_tier(body):
         if not text or (box and box.group(1) not in ("x", "X")):
             continue
         label = TIER_LABEL_RE.match(text)
-        # "## Review tier", with the value on the next line, or as ticked boxes
-        separator, value = label.groups() if label else (
-            None, text if heading == "value" or heading == "boxes" and box else None)
-        heading = "value" if label and separator is None else "boxes" if heading and box else None
+        # "## Review tier", with the value on the next line, or as ticked boxes. After a plain "Tier:",
+        # the next line counts only if it is a box or nothing but a tier: it may be about something else.
+        separator, value = label.groups() if label else (None, text if heading == "value" or heading and box or (
+            heading == "name" and re.match(r"(?i)(?:routine|substantial|high[- ]?stakes)\W*$", text)) else None)
+        if label:
+            blank = bool(separator and not value)
+            heading = None if value else "name" if separator and not line.lstrip().startswith("#") else "value"
+        else:
+            heading = "boxes" if heading and box else None
         if not value:
             if separator:
                 unread.append("blank")
             continue
+        if blank:
+            unread.pop()  # it was not blank after all
+            blank = False
         values.append(value)
         match = TIER_VALUE_RE.match(value)
         if match and not TIER_OPEN_RE.match(value):
@@ -1935,6 +1943,8 @@ def lookup_live_pr(job, runs):
 def base_problem(job, pr):
     """Why JOB's review covers another diff although the head is the same, or None. The target branch
     merely gaining commits does not change what a PR's diff shows; the point it branches from does."""
+    if pr.get("base_ref") and not (job.get("base_ref") and job.get("merge_base")):
+        return "the review's record is from before this helper saved what a review compared, so it cannot be tied to the PR's diff"
     if job.get("base_ref") and pr.get("base_ref") and job["base_ref"] != pr["base_ref"]:
         return "the PR now targets %s, but the review compared it with %s; review the new diff" % (
             pr["base_ref"], job["base_ref"])
@@ -2403,7 +2413,8 @@ def send_review(job, body, comments):
 def not_postable(job):
     """Checked right before every post. Records why the review must not be posted and returns the exit
     code, or returns None."""
-    if job.get("unconfirmed") and not job.get("again"):
+    earlier = unconfirmed_runs(dict(job, post_started=None), job["expected_head_sha"], "")
+    if earlier and not job.get("again"):
         # An earlier run's review of this head may have turned up while this one was being written.
         reviews = list_github_reviews(job["host"], job["owner"], job["repo"], job["number"])
         if reviews is None:
@@ -2411,7 +2422,7 @@ def not_postable(job):
                        "confirmed, and GitHub's review list could not be read to see whether it was posted, so this "
                        "one was not posted")
             return 4
-        late = late_review(unconfirmed_runs(dict(job, post_started=None), job["expected_head_sha"], ""), reviews, job)
+        late = late_review(earlier, reviews, job)
         if late:
             job.update(result="not_published", failure_note="an earlier review of this head did reach GitHub (%s), so "
                        "this one was not posted" % late[1]["url"])
@@ -2761,6 +2772,9 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
 def codex_headless_start(host, owner, repo, number, url, folder, title_override, as_json, tier=None, again=False):
     if in_ci():
         raise OperationError("a headless Codex review never runs in CI; run it from a local session")
+    if ":" in host:
+        raise OperationError("gh cannot be told which port to post to, so a headless review cannot use %s; use "
+                             "--interactive instead" % host)
     if not folder:
         raise OperationError("a headless Codex review runs in the PR's local checkout, so that the "
                              "repository's instructions apply; run it from there or pass --folder PATH")

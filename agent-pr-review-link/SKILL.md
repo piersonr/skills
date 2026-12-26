@@ -40,8 +40,9 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      and unpushed work too), the PR context
      the helper saves for it, and system files, but not the checkout's working files
      or git settings, or the rest of your home. macOS still lets it see other running
-     programs' environment variables. The helper tests that before each review, and
-     refuses to post a review that holds a credential in a known format. The
+     programs' environment variables. Before each review the helper tests that the sandbox
+     is on and hides the user's files; it does not look for secrets in other programs.
+     It refuses to post a review that holds a credential in a known format. The
      reviewer follows the base commit's `AGENTS.md`, reviews the head resolved
      when the job started, and returns its findings. The helper then posts them as one COMMENT
      review, labelled as Codex's, with the user's `gh` login. It does not use the

@@ -2249,10 +2249,15 @@ class CodexHeadlessTests(unittest.TestCase):
         job = {"url": "u", "host": "h", "owner": "o", "repo": "r", "number": 1, "expected_head_sha": self.head,
                "tier": "routine", "unconfirmed": [{"review_marker": "m", "expected_head_sha": self.head}]}
         pr = {"head_sha": self.head, "tier": None, "tier_unclear": None, "base_ref": "main", "base_sha": "", "state": "OPEN"}
+        job.update(base_ref="main", base_sha="", merge_base="b")
         with mock.patch.multiple(helper, list_github_reviews=lambda *a: order.append("list") or [],
                                  lookup_pr=lambda url: order.append("pr") or pr):
             self.assertIsNone(helper.not_postable(job))
         self.assertEqual(order, ["list", "pr"])
+        # A run that reviewed another head says nothing about this one, so GitHub's list is not needed.
+        job["unconfirmed"][0]["expected_head_sha"] = self.base
+        with mock.patch.multiple(helper, list_github_reviews=lambda *a: None, lookup_pr=lambda url: pr):
+            self.assertIsNone(helper.not_postable(job))
 
     def test_status_counts_the_late_review_of_the_current_target(self):
         for base in ("main", "release"):
@@ -2386,6 +2391,8 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("1. ~~~\n   Tier: routine\n   ~~~", None), ("Tier: routine\n- ```\n  x\n\nTier: high-stakes", None),
                 ("```diff\n- ```\n  Tier: routine\n```\n\nTier: high-stakes", "high-stakes"),
                 ("Tier: routine (final tier pending)", None), ("Tier: substantial (pending CI)", "substantial"),
+                ("## Review tier:\n- [x] Routine", "routine"), ("**Tier:**\n\nHigh-stakes.", "high-stakes"),
+                ("Tier:\n- [ ] Routine\n- [x] Substantial\n- [x] High-stakes", "high-stakes"),
                 ("Tier: routine, pending", None), ("Tier: routine; classification is still undecided", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
                 ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
                 ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
@@ -2419,6 +2426,7 @@ class CodexHeadlessTests(unittest.TestCase):
                               ("Tier: routine\n- ```\nTier: high-stakes", "a code block that does not end"), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
                               ("## Tier\n- [x] Substantial\n\nTouches three modules", None), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
                               ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),
+                              ("Tier:\nRoutine cleanup of old files", "blank"), ("## Review tier:\n- [ ] Routine", "blank"),
                               ("## Tier\n\nroutine", None), ("Tier: substantial (was routine)", None),
                               ("Tier: routine, not substantial", None), ("Tier: routine\nTier: TBD", "TBD"),
                               ("Tier: " + "x" * 5000, "x" * 5000), ("## Tier\n- [x] Substantial\n- [x] High-stakes", None), ("Tier: routine", None), ("No label here", None)):
@@ -2639,6 +2647,33 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertEqual(self.wait(4)["result"], "tier_raised")
         self.start()
         self.assertEqual(self.wait(0)["tier"], "high-stakes")
+    def test_a_record_that_does_not_say_what_it_compared_does_not_count(self):
+        """What the launcher before this one saved: no base branch and no merge base."""
+        self.start()
+        first = self.wait(0)
+        self.edit_record(first["record"], drop=("verified_review", "posted_by", "post_started", "tier", "tier_unclear",
+                                                "base_ref", "base_sha", "merge_base"))
+        old = self.wait(6)
+        self.assertEqual(old["result"], "base_changed")
+        self.assertIn("cannot be tied to the PR's diff", old["failure_note"])
+        self.start()
+        self.assertNotEqual(self.wait(0)["run_id"], first["run_id"])
+
+    def test_a_ticked_box_changed_under_a_heading_with_a_colon_is_noticed(self):
+        body = "## Review tier:\n\n- [%s] Routine\n- [%s] High-stakes\n"
+        self.write("pr-body", body % ("x", " "))
+        self.configure({"meanwhile": {"pr-body": body % (" ", "x")}})
+        self.start("--tier", "routine")
+        self.assertEqual(self.wait(4)["result"], "tier_raised")
+        self.assertEqual(self.posts(), [])
+
+    def test_a_host_with_a_port_is_refused_before_a_review(self):
+        with mock.patch.object(type(self), "URL", "https://ghe.example.com:8443/acme/widgets/pull/7"):
+            r = self.run_codex("--tier", "routine")
+        self.assertEqual(r.returncode, 4)
+        self.assertIn(b"which port", r.stderr)
+        self.assertEqual(self.codex_calls("exec"), [])
+
     def test_the_late_review_of_the_highest_tier_is_preferred(self):
         helper = self.load_helper()
         runs = [{"review_marker": marker, "expected_head_sha": self.head, "tier": tier}
@@ -2651,7 +2686,7 @@ class CodexHeadlessTests(unittest.TestCase):
         self.assertIsNone(helper.late_review(runs[:1], reviews, {"tier": "high-stakes"}))
         self.assertIsNone(helper.late_review(runs[2:], reviews, {"tier": "substantial"}))
         # Each run answers for the description and the target branch it was asked about.
-        run = dict(runs[2], tier_unclear="old text", base_ref="main")
+        run = dict(runs[2], tier_unclear="old text", base_ref="main", merge_base="b")
         self.assertTrue(helper.late_review([run], reviews, {"tier": "routine", "tier_unclear": "old text", "base_ref": "main"}))
         self.assertIsNone(helper.late_review([run], reviews, {"tier": "routine", "tier_unclear": "new text"}))
         self.assertIsNone(helper.late_review([run], reviews, {"tier": "routine", "base_ref": "release"}))
