@@ -47,12 +47,22 @@ Each tier has its own model; the Codex CLI's default is never used:
     substantial   GPT-6.2 Sol, high effort (GPT-6.1 Sol on an older CLI)
     high-stakes   GPT-6.3 Astra, high effort
 
-The tier comes from --tier or from the PR description's "Tier:" line, whichever
-is higher. If neither names one, the job refuses to start. The job prefers the
-Codex CLI inside the ChatGPT app and otherwise uses the one on PATH. It refuses
-to start if neither can run the tier's model. If the description's tier line is
-raised, or changes to something unclear, during or after the review, the review
-no longer counts (tier_raised).
+The PR description must state the tier on exactly one line that says nothing else:
+
+    Tier: high-stakes
+
+A -, * or + bullet, bold or code marks, a final period, and the PR template's
+"(routine / substantial / high-stakes)" before the colon are fine. Any reason goes on
+another line. No other wording is interpreted: without that line, or with a second
+line that looks like one, the helper refuses to start, whatever --tier says. Below
+high-stakes, it also refuses when the word "tier" comes with, or just before, a higher
+tier's name, or on one line with TBD, TBC or undecided,
+or when a ticked box names only a higher tier.
+--tier can only raise the tier. If the description's tier is raised, or stops being
+clear, during or after the review, a review at a lower tier no longer counts (tier_raised).
+
+The job prefers the Codex CLI inside the ChatGPT app and otherwise uses the one on
+PATH. It refuses to start if neither can run the tier's model.
 
 If the review is not posted, or cannot be confirmed on GitHub, the job says so and
 names the file holding the whole review, and whether that text was checked for
@@ -111,7 +121,7 @@ Options:
                    `codex <url>` printed before headless became the default)
     --tier TIER    routine, substantial, or high-stakes, for a headless Codex
                    review; it can raise the tier in the PR description, not
-                   lower it
+                   lower it or stand in for it
     --wait         wait for the PR's headless Codex review job to end
     --start        start a named Claude background review immediately, or run
                    a Codex QA review to completion
@@ -224,18 +234,18 @@ PR_CODEX_DISABLED_FEATURES = QA_CODEX_DISABLED_FEATURES + (
     "browser_use_full_cdp_access", "external_agent_memory_import", "in_app_browser", "in_app_local_automation",
     "multi_agent_v2", "plugin_sharing", "skill_mcp_dependency_install", "tool_suggest")
 TIERS = ("routine", "substantial", "high-stakes")
-TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|=\u2013\u2014-]| is | remains ) ?(.*))?$", re.I)
-TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
-# "routine -> TBD" names no tier yet, whatever it says first.
-TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21ff\u2794-\u27bf]|[-\u2013\u2014]+>"
-                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|undecided|pending(?=\W*$|\s+(?:(?:a|the|final)\s+)*(?:decision|tier|classification)))\b"
-                          # "pending CI" is about something else
-                          r"|.*\b(?:tier|classification)\s+(?:is\s+)?(?:still\s+)?(?:tbd|tbc|undecided|pending)\b)", re.I)
-# A ticked "High-stakes" or "High-stakes (login)", but not "High-stakes review posted".
-TIER_BOX_RE = re.compile(r"^(?:routine|substantial|high[- ]?stakes)\s*(?:$|[^\w\s])", re.I)
-TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
-NOT_TIER_RE = re.compile(r"\b(?:not|no|non|never|below|without)(?: (?:a|an|any|to|in|longer|escalated|raised|touching))*"
-                         r"[ -](?:routine|substantial|high[- ]?stakes)\b", re.I)
+# The one line that states a PR's tier. The words in brackets are the ones a PR template may carry.
+TIER_LINE_RE = re.compile(r"^ {0,3}(?:[-+*] +)?M*tierM*(?: \(routine / substantial / high-stakes\)M*)?:[*_` ]*"
+                          r"(routine|substantial|high-stakes)M*(?:\.M*)? *$".replace("M", "[*_`]"), re.I | re.A)
+# A line that starts as a tier line does. A second one, or one in another form, stops the review until it is fixed.
+TIER_LABEL_RE = re.compile(r"(?:(?:review|risk)[ -])?tier(?: ?\([^()]*\))? ?(?:$|[^\w\s,.;'\u2019)/(-]|-(?!\w)"
+                           r"|(?=(?:routine|substantial|high\W{0,3}stakes|tbd)\b))", re.I)
+# The names of the tiers above each of these. Nothing is above high-stakes.
+TIER_ABOVE_RE = {"routine": re.compile(r"\b(?:substantial|high\W{0,3}stakes)\b", re.I),
+                 "substantial": re.compile(r"\bhigh\W{0,3}stakes\b", re.I)}
+TIER_OPEN_RE = re.compile(r"\b(?:tbd|tbc|undecided)\b", re.I)
+TIER_LINE_HELP = ("give the PR description exactly one line that says only `Tier: routine`, `Tier: substantial` or "
+                  "`Tier: high-stakes`, with any reason on another line")
 # The effort, and the models in order of preference, for each tier. Never the CLI's own default,
 # which is a lesser model than a substantial PR needs.
 TIER_REVIEWERS = {
@@ -426,89 +436,90 @@ def read_pause(seconds):
     time.sleep(min(seconds, float(os.environ.get("AGENT_PR_REVIEW_LINK_POLL_SECONDS") or seconds)))
 
 
+def plain_text(line):
+    """LINE without its Markdown marks, HTML tags, invisible characters or unusual spaces."""
+    if re.match(r"\s*<!--(?!-?>)(?:(?!-->).)*-->\s*$", line):
+        return ""  # a PR template's note, which GitHub does not show
+    line = re.sub(r"(?<=\w)<!--[^<>]*-->(?=\w)", "", line)  # one inside a word does not part it
+    text = re.sub(r"</?[a-z][^<>]*>", " ", re.sub(r"\\(?=[^\w\s])", "", line), flags=re.I)  # <br> parts two words
+    text = re.sub(r"[*_`~]+", "", text)
+    text = re.sub(r"&#?\w{1,10};", lambda match: html.unescape(match.group()), text)  # it fails on a very long number
+    text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
+    # A ticked box comes first, or its bracket would be taken for punctuation and leave "x]" behind.
+    return re.sub(r"^(?:\[x\]|[\W\d_])+", "", text, flags=re.I)
+
+
+def ends_hidden(lines):
+    """True when the text after LINES would be inside a code block or a comment."""
+    fence, comment = None, False
+    for line in lines:
+        line = line.expandtabs(4)
+        if not comment:
+            mark = re.match(r"([ \t>]*)((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$", line)
+            if mark:
+                # A block ends only at the quote depth it began at, and no further in than its container may allow.
+                quotes, column = mark.group(1).count(">"), len(mark.group(1).split(">")[-1] + mark.group(2))
+            if fence:
+                if mark and not mark.group(2) and not mark.group(4).strip() and (
+                        mark.group(3).startswith(fence[0]) and quotes == fence[1] and column <= max(3, fence[2])):
+                    fence = None
+                continue
+            if mark and not (mark.group(3)[0] == "`" and "`" in mark.group(4)):
+                fence = mark.group(3), quotes, column
+                continue
+            line = re.sub(r"`[^`]*`", "", line)
+        opened, closed = line.rfind("<!--"), line.rfind("-->")
+        comment = opened > closed or comment and closed < 0
+    return bool(fence or comment)
+
+
 def pr_body_tier(body):
-    """(tier, unclear, floor): the highest tier a PR description's own Tier lines name, or None, and
-    the text of Tier lines that could not be read as one, whole, so that any edit to them shows.
-    When that leaves no tier, every other line that mentions one is added: a layout this cannot
-    read may hold the declaration. FLOOR is then the highest tier that a line did name clearly:
-    the caller has to name a tier, but cannot go below that one.
+    """(tier, problem): the tier the PR description states and None, or None and why it states none.
 
-    Ticked boxes count up to the next heading, whatever text comes before them. After a line that
-    names a tier itself, only a box that is just a tier does: others may be a checklist.
-
-    No tier never means routine: descriptions word this in too many ways to read them all,
-    so a review does not start until the caller names the tier. That includes a line that
-    names one tier and also mentions a higher one. Comments, code blocks, quotes and
-    unticked boxes are not declarations."""
-    named, mentioned, values, unread, fence, heading, blank = [], [], [], [], None, None, False
-    section, level = None, 0  # what ticked boxes mean here, and the depth of the heading that began it
-    visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
-    visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
-    lines, recorded = re.sub("[\u2010\u2011]", "-", visible).splitlines(), set()
-    for index, line in enumerate(lines):
-        # A block may start inside a list, but a list marker never ends one.
-        mark = re.match(r"^[\s>]*(`{3,}|~{3,})(.*)$" if fence else r"^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
-        if mark and fence is None:
-            fence = mark.group(1)
+    Exactly one line may state it, in the form TIER_LINE_RE gives. Nothing is worked out from any other
+    wording: people word this in too many ways to read them all safely. So a second line that starts like
+    one is a problem even when both agree, and so is the word "tier" on the same line as a higher tier's
+    name, or just before it: on the line above, or above its list of boxes or table.
+    A ticked box that names only a higher tier is one anywhere. Quotes, code blocks and longer comments count too."""
+    lines = [(index, line, plain_text(line)) for index, line in enumerate((body or "").splitlines())]
+    lines = [entry for entry in lines if entry[2]]
+    labels = [entry for entry in lines if TIER_LABEL_RE.match(entry[2])]
+    if not labels:
+        return None, "it has no tier line"
+    if len(labels) > 1:
+        return None, "it has %d lines that look like a tier line, so remove or reword all but one: %s" % (
+            len(labels), "; ".join(json.dumps(one_line(line, 80)) for _, line, _ in labels[:3]))
+    index, line, _ = labels[0]
+    stated = TIER_LINE_RE.match(line)
+    if not stated:
+        return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(line, 120))
+    if ends_hidden((body or "").splitlines()[:index + 1]):
+        return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
+    tier = stated.group(1).lower()
+    above = TIER_ABOVE_RE.get(tier)
+    source, listed = None, False  # the last line about a tier, while it still applies, and whether its list has begun
+    for number, line, text in lines:
+        box = re.match(r"[\s>]*(?:[-*+]|\d+[.)])\s+\[([ xX])\]", line)
+        row = bool(box) or line.lstrip(" >").startswith("|")
+        if number == index:
+            source, listed = None, False  # a heading above the tier line was about that line
             continue
-        if mark and mark.group(1).startswith(fence or "") and not mark.group(2).strip():
-            fence = None
+        if re.search(r"\btiers?\b", text, re.I):
+            source = line
+        elif listed and not row:
+            source = None
+        elif box and box.group(1) == " ":
+            listed = True
             continue
-        if fence or line.lstrip().startswith(">"):
-            continue
-        text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        text = re.sub(r"[*_`]+", "", text).strip()
-        text = " ".join(re.sub(r"^(?:[-+|]|\d+[.)]|#{1,6})\s*", "", text).split())
-        box = re.match(r"^\[([ xX]?)\] ?", text)
-        if box:
-            text = text[box.end():]
-        if not text or (box and box.group(1) not in ("x", "X")):
-            continue
-        label = TIER_LABEL_RE.match(text)
-        depth = len(re.match(r"\s*(#{0,6})(?=\s|$)|", line).group(1) or "")
-        if depth and depth <= level and not label:
-            section = None
-        # "## Review tier", with the value on the next line, or as ticked boxes. After a plain "Tier:",
-        # the next line counts only if it is a box or nothing but a tier: it may be about something else.
-        separator, value = label.groups() if label else (None, text if heading == "value" or heading and box or (
-            heading == "name" and re.match(r"(?i)(?:routine|substantial|high[- ]?stakes)\W*$", text)) or (
-            box and section and (TIER_NAME_RE if section == "choice" else TIER_BOX_RE).search(text)) else None)
-        if label:
-            blank = bool(separator and not value)
-            stated = TIER_VALUE_RE.match(value or "") and not TIER_OPEN_RE.match(value)
-            section, level = "stated" if stated else "choice", depth or 6
-            heading = None if value else "name" if separator and not line.lstrip().startswith("#") else "value"
-        else:
-            heading = "boxes" if heading and box else None
-        if not value:
-            if separator:
-                unread.append("blank")
-            continue
-        if blank:
-            unread.pop()  # it was not blank after all
-            blank = False
-        values.append(value)
-        recorded.add(index)
-        match = TIER_VALUE_RE.match(value)
-        if match and not TIER_OPEN_RE.match(value):
-            named.append((match.group(1) or "high-stakes").lower())
-            section = section if box else "stated"
-        else:
-            unread.append(value)
-        mentioned += [(match.group(1) or "high-stakes").lower()
-                      for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
-    if fence:
-        # It may hide a declaration, so do not guess. Nothing is above high-stakes, so that one stands.
-        recorded.clear()
-        values = ["a code block that does not end"]
-    floor = higher_tier(*named)
-    if floor == "high-stakes" or floor and not fence and not tier_exceeds(higher_tier(*mentioned), floor):
-        return floor, one_line("; ".join(unread), 10 ** 6) or None, floor
-    values = values or unread
-    if values:
-        plain = [" ".join(re.sub(r"[*_`]+", "", line).split()) for line in lines]
-        values = values + [line for index, line in enumerate(plain) if index not in recorded and TIER_NAME_RE.search(line)]
-    return None, one_line("; ".join(values), 10 ** 6) or None, floor
+        if above and box and re.match(r"(?:%s)\s*(?:$|[^\w\s])" % above.pattern, text, re.I):
+            source = line  # a ticked box that names only a tier chooses it, wherever it is
+        if above and source and (above.search(text) or source is line and TIER_OPEN_RE.search(text)):
+            return None, ("it says %s, but another line mentions a tier together with a higher or open one, so correct the tier "
+                          "line or reword the other: %s" % (tier, json.dumps(one_line(source, 120))))
+        if source is not line and not row:
+            source = None
+        listed = row
+    return tier, None
 
 
 def lookup_pr(url):
@@ -520,7 +531,7 @@ def lookup_pr(url):
             break
     if not isinstance(data, dict) or not data.get("headRefOid"):
         raise OperationError("could not read the pull request title and head with gh")
-    tier, unclear, floor = pr_body_tier(str(data.get("body") or ""))
+    tier, unclear = pr_body_tier(str(data.get("body") or ""))
     return {
         "title": clean_title(data.get("title") or ""),
         "head_sha": str(data["headRefOid"]),
@@ -530,7 +541,6 @@ def lookup_pr(url):
         "url": str(data.get("url") or url),
         "tier": tier,
         "tier_unclear": unclear,
-        "tier_floor": floor,
     }
 
 
@@ -1926,24 +1936,15 @@ def tier_exceeds(tier, ran):
     return bool(tier) and TIERS.index(tier) > TIERS.index(ran or "substantial")
 
 
-def least_tier(pr):
-    """The least a review of PR may run at, or None: the tier its description gives, or, when that
-    is unclear, the highest one it does name clearly."""
-    return higher_tier(pr.get("tier"), pr.get("tier_floor"))
-
-
 def tier_problem(job, pr):
     """Why JOB's review is not enough for the tier as PR gives it, or None."""
     ran = job.get("tier")
-    if tier_exceeds(least_tier(pr), ran):
+    if tier_exceeds(pr.get("tier"), ran):
         return ("the PR description now says %s, but this review ran at a lower tier (%s); request a review of "
-                "this head at that tier" % (least_tier(pr), ran or "not recorded"))
-    # Records from before tiers were kept skip this: they never saved the line to compare with, so an old
-    # review would lose its credit without any edit.
-    if pr.get("tier_unclear") and pr["tier_unclear"] != job.get("tier_unclear") and ran in ("routine", "substantial"):
-        # Unclear is not absent: an edit such as "substantial -> high-stakes" may have raised it.
-        return ("the PR description's tier line changed and is now unclear (%s), so it may have been raised; make it "
-                "name one tier, or request the review again with --tier" % json.dumps(pr["tier_unclear"][:120]))
+                "this head at that tier" % (pr["tier"], ran or "not recorded"))
+    if pr.get("tier_unclear") and ran != "high-stakes":
+        # It may have been raised. Nothing is above high-stakes, so that review stands.
+        return "the PR description no longer states one clear tier (%s); %s" % (pr["tier_unclear"], TIER_LINE_HELP)
     return None
 
 
@@ -2819,11 +2820,10 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
     pr = lookup_pr(url)
     if pr["state"] != "OPEN":
         raise OperationError("the pull request is %s; no review was started" % pr["state"].lower())
-    pr["tier"] = higher_tier(tier, pr["tier"])
     if pr["tier"] is None:
-        raise UsageError("no review tier found in the PR description; pass --tier routine, substantial or "
-                         "high-stakes, or add a line such as `Tier: substantial`. No review was started")
-    pr["tier"] = least_tier(pr)
+        raise UsageError("cannot tell the review tier from the PR description: %s. No review was started; %s. "
+                         "--tier can raise that tier, not replace the line" % (pr["tier_unclear"], TIER_LINE_HELP))
+    pr["tier"] = higher_tier(tier, pr["tier"])
     # Refuse now, not in the background, and check the login of the CLI that will run.
     check_codex_login(codex_pr_reviewer(pr["tier"])[0])
     pointer_path = codex_pr_pointer(host, owner, repo, number)
@@ -2840,7 +2840,7 @@ def codex_headless_start(host, owner, repo, number, url, folder, title_override,
             os.close(lock)
 
 
-UNCONFIRMED_KEYS = ("run_id", "review_marker", "expected_head_sha", "tier", "tier_unclear", "base_ref", "base_sha", "merge_base",
+UNCONFIRMED_KEYS = ("run_id", "review_marker", "expected_head_sha", "tier", "base_ref", "base_sha", "merge_base",
                     "requested_model", "codex_thread_id",
                     "codex_model", "codex_effort", "saved_message", "saved_message_screened", "posted_by")
 
@@ -2905,7 +2905,10 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         live = lookup_live_pr({"url": url, "host": host, "owner": owner, "repo": repo}, runs)
         if live["head_sha"] != pr["head_sha"]:
             raise OperationError("the PR's head moved while the review was being started; start it again")
-        return dict(live, tier=higher_tier(pr["tier"], least_tier(live)))
+        if live["tier"] is None:
+            raise OperationError("the PR's tier line changed while the review was being started: %s; %s"
+                                 % (live["tier_unclear"], TIER_LINE_HELP))
+        return dict(live, tier=higher_tier(pr["tier"], live["tier"]))
 
     if pointer and isinstance(pointer.get("job"), str):
         try:
@@ -2973,7 +2976,6 @@ def codex_headless_launch(host, owner, repo, number, url, folder, title_override
         "title": title,
         "expected_head_sha": pr["head_sha"],
         "tier": pr["tier"],
-        "tier_unclear": pr["tier_unclear"],  # what the caller could already see when they chose the tier
         "posted_by": "agent-pr-review-link",
         "review_marker": review_marker(run_id, pr["head_sha"]),
         "unconfirmed": unconfirmed_runs(read_job(pointer["job"]), None, pointer["job"]) if existing else [],
@@ -3093,7 +3095,7 @@ def codex_review_and_post(job, prefix, context):
         job.update(result="head_moved", failure_note="the PR head moved to %s before the review started; "
                    "nothing was reviewed" % pr["head_sha"])
         return EXIT_HEAD_MOVED
-    job["tier"] = higher_tier(job.get("tier"), least_tier(pr))  # it may have been raised since the launch
+    job["tier"] = higher_tier(job.get("tier"), pr["tier"])  # it may have been raised since the launch
     problem = tier_problem(job, pr)
     if problem:
         job.update(result="tier_raised", failure_note=problem + ". Nothing was reviewed")
