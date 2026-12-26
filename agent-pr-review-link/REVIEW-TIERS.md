@@ -199,13 +199,17 @@ exists, request the review through the reviewing lineage's own CLI:
   run from the PR's checkout, starts a headless Codex review in the background
   on the user's ChatGPT login, never an API key. Codex reviews the exact head
   resolved at launch, with a read-only filesystem, no network and no GitHub
-  token; the launcher posts the review. The tier, from the PR description or
-  `--tier`, whichever is higher, sets the model: GPT-6.1 Terra at medium effort
-  for routine, GPT-6.2 Sol at high effort for substantial (GPT-6.1 Sol on an
-  older Codex CLI), and GPT-6.3 Astra at high effort for high-stakes. Verify it with `agent-pr-review-link codex --status --json
-  <full-pr-url>`: only a `finished` job with result `reviewed` counts. A job
-  that reports `head_moved`, `stale_head`, `verification_unavailable`,
-  `not_published`, `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a review of the current head.
+  token; the launcher posts the review. Codex can still read other local files,
+  so the launcher refuses to post text that holds a credential in a known format.
+  The tier, from the PR description or `--tier`, whichever is higher, sets the
+  model: GPT-6.1 Terra at medium effort for routine, GPT-6.2 Sol at high effort
+  for substantial (GPT-6.1 Sol on an older Codex CLI), and GPT-6.3 Astra at high
+  effort for high-stakes. Verify it with
+  `agent-pr-review-link codex --status --json <full-pr-url>`: only a `finished`
+  job with result `reviewed` counts. A job that reports `head_moved`,
+  `stale_head`, `base_changed`, `verification_unavailable`, `not_published`,
+  `wrong_model`, `tier_raised`, `timed_out`, `failed` or `interrupted` is not a
+  review of the current head.
   `--interactive` is the opt-out. It opens the Codex app with the request
   typed in, and nothing is sent until the user presses Enter. A prefilled,
   unsent request is not a review.

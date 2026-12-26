@@ -36,10 +36,12 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
      (with the result and the review URL) or `interrupted`.
      The reviewer runs `codex exec` on the ChatGPT login. It never uses an API
      key, and it never runs in CI. It has a read-only filesystem, no network and
-     no GitHub token. It reviews the head resolved when the job started, using PR
-     context the helper saves for it, and returns its findings. The helper then
-     posts them as one COMMENT review, labelled as Codex's, with the user's `gh`
-     login. It does not use the repository's own review publisher. For a
+     no GitHub token. It can still read other local files, so the helper refuses
+     to post a review that holds a credential in a known format. It reviews the
+     head resolved when the job started, using PR context the helper saves for
+     it, and returns its findings. The helper then posts them as one COMMENT
+     review, labelled as Codex's, with the user's `gh` login. It does not use the
+     repository's own review publisher. For a
      re-review after fixes, run it again on the new head.
      The tier sets the model: GPT-6.1 Terra at medium effort for routine, GPT-6.2
      Sol at high effort for substantial (GPT-6.1 Sol on an older Codex CLI), and
@@ -53,15 +55,15 @@ to use it is [REVIEW-TIERS.md](REVIEW-TIERS.md). Read it before choosing a tier.
 4. Treat a review as done only when it is verified on the expected head. For
    `claude --status`, that is the `reviewed` status. For the headless Codex
    review, it is a `finished` job with result `reviewed` and a review URL. Status
-   checks the live head each time, and reports `stale_head` after a new push. A
-   process exit or transcript is not evidence. A stale head needs a delta or
-   full re-review, per the tiers.
+   checks the live head each time, and reports `stale_head` after a new push or
+   `base_changed` after a retarget. A process exit or transcript is not evidence.
+   A stale head needs a delta or full re-review, per the tiers.
 5. Report a helper failure without implying the PR failed. Exit codes:
    - 2: a usage error, including no review tier found in the PR description; pass
      `--tier`.
    - 3: the app could not be opened, and the output still carries the link.
    - 5: Codex is not logged in with ChatGPT.
-   - 6: the head moved.
+   - 6: the head moved, or the PR was retargeted to another branch.
    - 7: the review is finished but not on GitHub: GitHub refused it, or it was
      sent and does not appear.
    - 8: the background job failed to start.

@@ -143,8 +143,10 @@ automatic Claude modes also need Claude Code.
 The default Codex PR review needs a current Codex CLI (`codex`) signed in with
 ChatGPT. It refuses to start with an API-key login, and it never runs in CI. It
 runs as a background job, with its log and PID under `~/.local/state/agent-jobs/`.
-Codex has a read-only filesystem, no network, and no GitHub token. The helper
-posts its review on the PR with your `gh` login, labelled as Codex's.
+Codex has a read-only filesystem, no network, and no GitHub token. It can still read
+other files on your machine, so the helper refuses to post a review that holds a
+credential in a known format. The helper posts the review on the PR with your `gh`
+login, labelled as Codex's.
 
 The `--interactive` handoff needs the Codex desktop app. The automatic Codex QA
 modes need the signed-in CLI as well.
