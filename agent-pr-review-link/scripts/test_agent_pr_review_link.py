@@ -2398,6 +2398,9 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("- Tier: high-stakes\n\nMerged main; the tier remains high-stakes, not substantial.", "high-stakes"),
                 ("````md\n```\nx\n````\nTier: routine", "routine"), ("```\n<!--\n```\nTier: routine", "routine"),
                 ("Use `<!--` here\nTier: routine", "routine"), ("<!-- a\n```\n-->\nTier: routine", "routine"),
+                ("Tier: routine\n- [x] <!-- not High-stakes --> Routine\n[ ] High-stakes\n[x] Tests pass", "routine"),
+                ("Tier: routine\n\n- [x] The tier is right\n- [x] Tests pass\n\nNo high-stakes code.", "routine"),
+                ("- a\n  ```\n  x\n  ```\nTier: routine\n\n    ~~~\n    x", "routine"),
                 ("<!-- Fill this in -->\n```sh\nrun\n```\nTier: routine\n```\nx", "routine")):
             with self.subTest(body=body):
                 self.assertEqual(helper.pr_body_tier(body), (expected, None))
@@ -2418,7 +2421,10 @@ class CodexHeadlessTests(unittest.TestCase):
                 "````md\n```\nTier: routine\n```\n````", "```\n- ```\nTier: routine\n```", "> Tier: routine", "    Tier: routine", "1. Tier: routine",
                 # Not shown as a statement on GitHub.
                 "<!--\nTier: routine\n-->", "<!-- Tier: routine -->", "<!-- open\nTier: routine", "```\nTier: routine\n```",
-                "- ~~~text\n  Tier: routine\n  ~~~"):
+                "- ~~~text\n  Tier: routine\n  ~~~",
+                # The first mark is not a fence on GitHub, so the second opens one.
+                "    ~~~\n\n~~~\nTier: routine\n~~~", "\t```\n\n```\nTier: routine\n```", "-     ~~~\n\n~~~\nTier: routine\n~~~",
+                "text\n    ~~~\n~~~\nTier: routine\n~~~"):
             with self.subTest(body=body):
                 tier, problem = helper.pr_body_tier(body)
                 self.assertIsNone(tier)
@@ -2456,7 +2462,11 @@ class CodexHeadlessTests(unittest.TestCase):
                       "- [ ] Routine\n- [ ] Substantial\n- [x] High-stakes", "- [X] **High-stakes** (login)",
                       "## Updated tier\nPick one:\n- [ ] Routine\n  docs only\n- [x] High-stakes",
                       "New tier: high\\-stakes", "New tier: high - stakes", "Updated tier: high\\-stakes",
-                      "| Area | Notes |\n| --- | --- |\n| Login | Auth changed<br>Tier: high-stakes |", "`<!--` New tier: high-stakes `-->`"):
+                      "| Area | Notes |\n| --- | --- |\n| Login | Auth changed<br>Tier: high-stakes |", "`<!--` New tier: high-stakes `-->`",
+                      "- [x] <!-- selected --> High-stakes", "- [x] <!-- a <b> --><!-- c --> **High-stakes**", "- [x] <!--->High-stakes",
+                      "- [x] High<!-- x -->-<!-- y -->stakes", "- [x] `<!--` High-stakes `-->`", "Final ti<!-- <b> -->er: high-stakes",
+                      "[ ] Routine\n[ ] Substantial\n[x] High-stakes", "> [X] High-stakes", "Pick a tier:\n[ ] Routine\n[x] It is high-stakes",
+                      "- [x] Updated tier:\n  High-stakes", "- [x] Updated tier:\n\n  **High-stakes**", "[x] The tier is now\nhigh-stakes"):
             for body in ("Tier: substantial\n" + other, "Tier: substantial\n- Reason: size\n\n" + other, other + "\n\nTier: routine"):
                 with self.subTest(body=body):
                     tier, problem = helper.pr_body_tier(body)
@@ -2468,7 +2478,8 @@ class CodexHeadlessTests(unittest.TestCase):
     def test_a_hostile_description_is_read_quickly(self):
         helper = self.load_helper()
         for text in ("-", "a ", "[x]", "<b", "<!--", "`", "tier (", "a-", " ", "```\n", "> - ", "\n", "- \n", ">\n",
-                     "tier is ", "tier: ", "tier\n", "| tier |\n", "- [x] tier\n", "&nbsp;", "```", "<!--\n", "1. ", "--> <!-- ", "*", "* "):
+                     "tier is ", "tier: ", "tier\n", "| tier |\n", "- [x] tier\n", "&nbsp;", "```", "<!--\n", "1. ", "--> <!-- ", "*", "* ", "<!--x-->",
+                     "<!---->", "[x] ", "    ~~~\n", "- [x] tier\nx\n"):
             for body in ((text * 65000)[:65000] + "\nTier: routine", "Tier: routine\n" + (text * 65000)[:65000],
                          "Tier:" + (text * 65000)[:65000] + "x", "Tier: routine" + (text * 65000)[:65000] + "x"):
                 with self.subTest(text=text):
@@ -2477,7 +2488,9 @@ class CodexHeadlessTests(unittest.TestCase):
                     self.assertLess(time.process_time() - started, 2)
 
     def test_the_flag_does_not_stand_in_for_the_line(self):
-        for body in ("", "Tier: critical\n", "Tier: high-stakes. Login.\n", "Tier: routine\n\nTier: high-stakes\n"):
+        for body in ("", "Tier: critical\n", "Tier: high-stakes. Login.\n", "    ~~~\n\n~~~\nTier: routine\n~~~\n",
+                     "Tier: routine\n- [x] <!-- selected --> High-stakes\n", "Tier: routine\n[ ] Routine\n[x] High-stakes\n",
+                     "Tier: routine\n- [x] Updated tier:\n  High-stakes\n", "Tier: routine\n\nTier: high-stakes\n"):
             self.write("pr-body", body)
             for args in ((), ("--tier", "high-stakes")):
                 r = self.run_codex(*args)
@@ -2578,7 +2591,10 @@ class CodexHeadlessTests(unittest.TestCase):
         self.forget()
         for body in ("Tier: high-stakes\n", unclear, "Tier: routine\n\n- [x] Tier: high-stakes\n",
                      "Tier: routine\n\n- **Tier after rebase:** high-stakes\n",
-                     "Tier: routine\n- [ ] Routine\n- [x] High-stakes\n"):  # raised while it ran
+                     "Tier: routine\n- [ ] Routine\n- [x] High-stakes\n",
+                     "Tier: routine\n- [x] <!-- selected --> High-stakes\n", "Tier: routine\n[ ] Routine\n[x] High-stakes\n",
+                     "Tier: routine\n- [x] Updated tier:\n  High-stakes\n",
+                     "    ~~~\n\n~~~\nTier: routine\n~~~\n"):  # raised while it ran
             self.write("pr-body", "Tier: routine\n")
             self.configure({"new_body": body})
             self.start()

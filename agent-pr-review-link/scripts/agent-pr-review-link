@@ -449,8 +449,14 @@ def plain_text(line):
     return re.sub(r"^(?:\[x\]|[\W\d_])+", "", text, flags=re.I)
 
 
+def without_comments(line):
+    """LINE without the comments that begin and end on it, which GitHub does not show."""
+    head, close, tail = line.rpartition("-->")  # every comment that opens in HEAD also closes, so this stays quick
+    return re.sub(r"<!--(?:-?>|.*?-->)", "", head + close) + tail
+
+
 def ends_hidden(lines):
-    """True when the text after LINES would be inside a code block or a comment."""
+    """True when the text after LINES would be inside a code block or a comment, or that is in doubt."""
     fence, comment = None, False
     for line in lines:
         line = line.expandtabs(4)
@@ -464,6 +470,8 @@ def ends_hidden(lines):
                         mark.group(3).startswith(fence[0]) and quotes == fence[1] and column <= max(3, fence[2])):
                     fence = None
                 continue
+            if mark and " " * 4 in mark.group(1) + mark.group(2):
+                return True  # a code block, or only text that looks like one: it depends on the list around it
             if mark and not (mark.group(3)[0] == "`" and "`" in mark.group(4)):
                 fence = mark.group(3), quotes, column
                 continue
@@ -497,23 +505,28 @@ def pr_body_tier(body):
         return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
     tier = stated.group(1).lower()
     above = TIER_ABOVE_RE.get(tier)
-    source, listed = None, False  # the last line about a tier, while it still applies, and whether its list has begun
+    # The last line about a tier, while it still applies, whether its list has begun, and the line just before.
+    source, listed, before = None, False, None
     for number, line, text in lines:
-        box = re.match(r"[\s>]*(?:[-*+]|\d+[.)])\s+\[([ xX])\]", line)
+        shown = without_comments(line)
+        box = re.match(r"[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?\[([ xX])\]", shown)
+        # Both readings count, as a comment's marks may themselves be quoted as code and so be shown.
+        texts = (text,) if shown == line else (text, plain_text(shown))
+        previous, before = before, line
         row = bool(box) or line.lstrip(" >").startswith("|")
         if number == index:
             source, listed = None, False  # a heading above the tier line was about that line
             continue
-        if re.search(r"\btiers?\b", text, re.I):
+        if any(re.search(r"\btiers?\b", text, re.I) for text in texts):
             source = line
-        elif listed and not row:
+        elif listed and not row and source is not previous:
             source = None
         elif box and box.group(1) == " ":
             listed = True
             continue
-        if above and box and re.match(r"(?:%s)\s*(?:$|[^\w\s])" % above.pattern, text, re.I):
+        if above and box and any(re.match(r"(?:%s)\s*(?:$|[^\w\s])" % above.pattern, text, re.I) for text in texts):
             source = line  # a ticked box that names only a tier chooses it, wherever it is
-        if above and source and (above.search(text) or source is line and TIER_OPEN_RE.search(text)):
+        if above and source and any(above.search(text) or source is line and TIER_OPEN_RE.search(text) for text in texts):
             return None, ("it says %s, but another line mentions a tier together with a higher or open one, so correct the tier "
                           "line or reword the other: %s" % (tier, json.dumps(one_line(source, 120))))
         if source is not line and not row:
