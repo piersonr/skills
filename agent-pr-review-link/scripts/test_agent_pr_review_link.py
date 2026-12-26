@@ -2684,6 +2684,17 @@ class CodexHeadlessTests(unittest.TestCase):
                 self.assertEqual(self.wait(4)["result"], "tier_raised")
                 self.forget()
 
+    def test_any_change_to_an_unclear_tier_shows(self):
+        helper = self.load_helper()
+        for before, after in (("Tier: TBD\n- [x] Routine (TBD)", "Tier: TBD\n- [x] High-stakes (TBD)"),
+                              ("| Tier | |\n|---|---|\n| Routine | x |", "| Tier | |\n|---|---|\n| High-stakes | x |"),
+                              ("Tier: ?\nIs it Routine?", "Tier: ?\nIs it High-stakes?"),
+                              ("Tier: -\n- Routine", "Tier: -\n- High-stakes"),
+                              ("Tier:\n", "Tier:\nHigh\u2011stakes: login"), ("Tier:\n", "Tier:\n**High**-stakes: login")):
+            old, new = helper.pr_body_tier(before), helper.pr_body_tier(after)
+            self.assertEqual((old[0], new[0]), (None, None), after)
+            self.assertNotEqual(old[1], new[1], after)
+
     def test_status_does_not_depend_on_reviews_of_other_heads(self):
         self.write("head", self.base)
         self.write("base-sha", self.base)

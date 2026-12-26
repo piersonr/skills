@@ -437,7 +437,8 @@ def pr_body_tier(body):
     named, mentioned, values, unread, fence, heading, blank = [], [], [], [], None, None, False
     visible = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
     visible = re.sub("(?i)(?<=high)[\u2012-\u2015\u2212](?=stakes)", "-", visible)
-    for line in re.sub("[\u2010\u2011]", "-", visible).splitlines():
+    lines, recorded = re.sub("[\u2010\u2011]", "-", visible).splitlines(), set()
+    for index, line in enumerate(lines):
         # A block may start inside a list, but a list marker never ends one.
         mark = re.match(r"^[\s>]*(`{3,}|~{3,})(.*)$" if fence else r"^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
         if mark and fence is None:
@@ -474,6 +475,7 @@ def pr_body_tier(body):
             unread.pop()  # it was not blank after all
             blank = False
         values.append(value)
+        recorded.add(index)
         match = TIER_VALUE_RE.match(value)
         if match and not TIER_OPEN_RE.match(value):
             named.append((match.group(1) or "high-stakes").lower())
@@ -483,13 +485,14 @@ def pr_body_tier(body):
                       for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
     if fence:
         # It may hide a declaration, so do not guess. Nothing is above high-stakes, so that one stands.
+        recorded.clear()
         named, values = [tier for tier in named if tier == "high-stakes"], ["a code block that does not end"]
     if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
         return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
     values = values or unread
     if values:
-        others = [" ".join(line.split()) for line in visible.splitlines() if TIER_NAME_RE.search(line)]
-        values += [line for line in others if not any(value in re.sub(r"[*_`]+", "", line) for value in values)]
+        plain = [" ".join(re.sub(r"[*_`]+", "", line).split()) for line in lines]
+        values = values + [line for index, line in enumerate(plain) if index not in recorded and TIER_NAME_RE.search(line)]
     return None, one_line("; ".join(values), 10 ** 6) or None
 
 
