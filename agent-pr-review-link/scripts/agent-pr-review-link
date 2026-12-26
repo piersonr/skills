@@ -56,7 +56,8 @@ A -, * or + bullet, bold or code marks, a final period, and the PR template's
 another line. No other wording is interpreted: without that line, or with a second
 line that looks like one, the helper refuses to start, whatever --tier says. Below
 high-stakes, it also refuses when the word "tier" comes with, or just before, a higher
-tier's name, or on one line with TBD, TBC or undecided.
+tier's name, or on one line with TBD, TBC or undecided,
+or when a ticked box names only a higher tier.
 --tier can only raise the tier. If the description's tier is raised, or stops being
 clear, during or after the review, a review at a lower tier no longer counts (tier_raised).
 
@@ -439,6 +440,7 @@ def plain_text(line):
     """LINE without its Markdown marks, HTML tags, invisible characters or unusual spaces."""
     if re.match(r"\s*<!--(?!-?>)(?:(?!-->).)*-->\s*$", line):
         return ""  # a PR template's note, which GitHub does not show
+    line = re.sub(r"(?<=\w)<!--[^<>]*-->(?=\w)", "", line)  # one inside a word does not part it
     text = re.sub(r"</?[a-z][^<>]*>", " ", re.sub(r"\\(?=[^\w\s])", "", line), flags=re.I)  # <br> parts two words
     text = re.sub(r"[*_`~]+", "", text)
     text = re.sub(r"&#?\w{1,10};", lambda match: html.unescape(match.group()), text)  # it fails on a very long number
@@ -451,6 +453,7 @@ def ends_hidden(lines):
     """True when the text after LINES would be inside a code block or a comment."""
     fence, comment = None, False
     for line in lines:
+        line = line.expandtabs(4)
         if not comment:
             mark = re.match(r"([ \t>]*)((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$", line)
             if mark:
@@ -476,7 +479,8 @@ def pr_body_tier(body):
     Exactly one line may state it, in the form TIER_LINE_RE gives. Nothing is worked out from any other
     wording: people word this in too many ways to read them all safely. So a second line that starts like
     one is a problem even when both agree, and so is the word "tier" on the same line as a higher tier's
-    name, or just before it: on the line above, or above its list of boxes or table. Quotes, code blocks and longer comments count too."""
+    name, or just before it: on the line above, or above its list of boxes or table.
+    A ticked box that names only a higher tier is one anywhere. Quotes, code blocks and longer comments count too."""
     lines = [(index, line, plain_text(line)) for index, line in enumerate((body or "").splitlines())]
     lines = [entry for entry in lines if entry[2]]
     labels = [entry for entry in lines if TIER_LABEL_RE.match(entry[2])]
@@ -489,7 +493,7 @@ def pr_body_tier(body):
     stated = TIER_LINE_RE.match(line)
     if not stated:
         return None, "its tier line is not in the standard form: %s" % json.dumps(one_line(line, 120))
-    if ends_hidden((body or "").splitlines()[:index]):
+    if ends_hidden((body or "").splitlines()[:index + 1]):
         return None, "its tier line seems to be inside a comment or a code block, so move it to the top"
     tier = stated.group(1).lower()
     above = TIER_ABOVE_RE.get(tier)
@@ -507,6 +511,8 @@ def pr_body_tier(body):
         elif box and box.group(1) == " ":
             listed = True
             continue
+        if above and box and re.match(r"(?:%s)\s*(?:$|[^\w\s])" % above.pattern, text, re.I):
+            source = line  # a ticked box that names only a tier chooses it, wherever it is
         if above and source and (above.search(text) or source is line and TIER_OPEN_RE.search(text)):
             return None, ("it says %s, but another line mentions a tier together with a higher or open one, so correct the tier "
                           "line or reword the other: %s" % (tier, json.dumps(one_line(source, 120))))
