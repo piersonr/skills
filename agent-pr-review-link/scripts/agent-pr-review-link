@@ -228,7 +228,7 @@ TIER_LABEL_RE = re.compile(r"^(?:(?:review|risk) )?tier(?: ?\([^)]*\))?(?: ?([:|
 TIER_VALUE_RE = re.compile(r"^(?:(routine|substantial)|high[- ]?stakes)\b(?! ?/ ?(?:routine|substantial|high))", re.I)
 # "routine -> TBD" names no tier yet, whatever it says first.
 TIER_OPEN_RE = re.compile(r"^(?:routine|substantial)\s*(?:[?>=\u00bb\u2190-\u21ff\u2794-\u27bf]|[-\u2013\u2014]+>"
-                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|undecided|pending(?=\W*$|\s+(?:decision|tier|classification)))\b"
+                          r"|(?:or|to|then|until|unless|if|was)\b|[/|(\[,.:;\u2013\u2014-]?\s*(?:tbd|tbc|undecided|pending(?=\W*$|\s+(?:(?:a|the|final)\s+)*(?:decision|tier|classification)))\b"
                           # "pending CI" is about something else
                           r"|.*\b(?:tier|classification)\s+(?:is\s+)?(?:still\s+)?(?:tbd|tbc|undecided|pending)\b)", re.I)
 TIER_NAME_RE = re.compile(r"\b(?:(routine|substantial)|high[- ]?stakes)\b", re.I)
@@ -427,6 +427,8 @@ def read_pause(seconds):
 def pr_body_tier(body):
     """(tier, unclear): the highest tier a PR description's own Tier lines name, or None, and
     the text of Tier lines that could not be read as one, whole, so that any edit to them shows.
+    When that leaves no tier, every other line that mentions one is added: a layout this cannot
+    read, such as boxes below an introduction, may hold the declaration.
 
     No tier never means routine: descriptions word this in too many ways to read them all,
     so a review does not start until the caller names the tier. That includes a line that
@@ -480,10 +482,15 @@ def pr_body_tier(body):
         mentioned += [(match.group(1) or "high-stakes").lower()
                       for match in TIER_NAME_RE.finditer(NOT_TIER_RE.sub("", value))]
     if fence:
-        named, values = [], ["a code block that does not end"]  # it may hide a declaration, so do not guess
+        # It may hide a declaration, so do not guess. Nothing is above high-stakes, so that one stands.
+        named, values = [tier for tier in named if tier == "high-stakes"], ["a code block that does not end"]
     if named and not tier_exceeds(higher_tier(*mentioned), higher_tier(*named)):
         return higher_tier(*named), one_line("; ".join(unread), 10 ** 6) or None
-    return None, one_line("; ".join(values or unread), 10 ** 6) or None
+    values = values or unread
+    if values:
+        others = [" ".join(line.split()) for line in visible.splitlines() if TIER_NAME_RE.search(line)]
+        values += [line for line in others if not any(value in re.sub(r"[*_`]+", "", line) for value in values)]
+    return None, one_line("; ".join(values), 10 ** 6) or None
 
 
 def lookup_pr(url):
@@ -1915,22 +1922,26 @@ def tier_problem(job, pr):
     return None
 
 
+def github_merge_base(job, base, head):
+    """Where GitHub says HEAD branches from BASE, or None if it cannot be read."""
+    # The second page holds no files, which can be large and are not needed.
+    argv = gh_api(job["host"], "--method", "GET", "repos/%s/%s/compare/%s...%s?per_page=1&page=2" % (
+        job["owner"], job["repo"], base, head))
+    for delay in READ_RETRY_SECONDS:
+        read_pause(delay)
+        data = run_json(argv, timeout=PR_READ_TIMEOUT_SECONDS)
+        if isinstance(data, dict) and isinstance(data.get("merge_base_commit"), dict):
+            return data["merge_base_commit"].get("sha")
+    return None
+
+
 def lookup_live_pr(job, runs):
     """The PR as it is now, with its merge base if the target branch moved since one of RUNS."""
     for _attempt in range(3):
         pr = lookup_pr(job["url"])
         if not any(run.get("merge_base") and run.get("base_sha") != pr["base_sha"] for run in runs):
             return pr
-        # The second page holds no files, which can be large and are not needed.
-        argv = gh_api(job["host"], "--method", "GET", "repos/%s/%s/compare/%s...%s?per_page=1&page=2" % (
-            job["owner"], job["repo"], pr["base_sha"], pr["head_sha"]))
-        merge_base = None
-        for delay in READ_RETRY_SECONDS:
-            read_pause(delay)
-            data = run_json(argv, timeout=PR_READ_TIMEOUT_SECONDS)
-            if isinstance(data, dict) and isinstance(data.get("merge_base_commit"), dict):
-                merge_base = data["merge_base_commit"].get("sha")
-                break
+        merge_base = github_merge_base(job, pr["base_sha"], pr["head_sha"])
         if not merge_base:
             raise OperationError("could not read where the PR now branches from its target; try again later")
         # That took time, so read the PR again. It must still be the one that was compared.
@@ -2102,7 +2113,7 @@ def ensure_commits(job, base, base_ref):
         return
     remote = matching_remote(job["host"], job["owner"], job["repo"], folder)
     if remote:
-        run_quiet(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", remote,
+        run_quiet(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", remote,
                    "refs/pull/%d/head" % job["number"], "refs/heads/" + base_ref],
                   cwd=folder, timeout=PR_FETCH_TIMEOUT_SECONDS)
     if not have_commits(folder, base, head):
@@ -2705,9 +2716,10 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
     if others and not job.get("again") and not summary["orphan_codex_pid"] and summary["status"] not in ("running", "starting"):
         # The PR may have gone back to a head that an earlier run reviewed.
         try:
-            pr = lookup_live_pr(job, others)
-            runs = [run for run in others if run["expected_head_sha"] == pr["head_sha"]]
-            late = late_review(runs, list_github_reviews(host, owner, repo, number), pr) if runs else None
+            head = lookup_pr(job["url"])["head_sha"]
+            runs = [run for run in others if run["expected_head_sha"] == head]
+            pr = lookup_live_pr(job, runs) if runs else None
+            late = late_review(runs, list_github_reviews(host, owner, repo, number), pr) if pr and pr["head_sha"] == head else None
         except OperationError:
             late = None  # whatever is reported below reads the live PR again
         if late:
@@ -2736,7 +2748,8 @@ def codex_pr_status(host, owner, repo, number, as_json, wait=False):
     if summary["status"] == "finished" and summary["result"] == "reviewed":
         # A review counts only for the head it examined, so check the live head every time it is reported.
         try:
-            pr = lookup_live_pr(dict(read_job(prefix), url=summary["pr_url"]), [job] + (job.get("unconfirmed") or []))
+            pr = lookup_live_pr(dict(read_job(prefix), url=summary["pr_url"]), [job] + [
+                run for run in job.get("unconfirmed") or [] if run.get("expected_head_sha") == summary["expected_head_sha"]])
         except OperationError:
             pr = None
         if pr is None:
@@ -3069,6 +3082,12 @@ def codex_review_and_post(job, prefix, context):
     if shown is None:
         raise OperationError("the checkout %s cannot show the PR's changes (a shallow clone lacks the history they "
                              "need). Nothing was reviewed" % job["folder"])
+    if run_quiet(["git", "rev-parse", "--is-shallow-repository"], cwd=job["folder"]) != "false" and (
+            github_merge_base(job, base, expected) != merge_base):
+        # Missing history can make git pick an older commit, and so show the wrong changes without an error.
+        raise OperationError("the checkout %s is a shallow clone, and GitHub did not confirm that it compares the PR with "
+                             "the right commit; run `git fetch --unshallow` there, then try again. Nothing was reviewed"
+                             % job["folder"])
     job.update(disabled_features=disabled, requested_model=model, base_ref=base_ref, base_sha=base, merge_base=merge_base,
                context_missing=missing,
                codex_version=run_quiet([binary, "--version"], env=codex_pr_env()))

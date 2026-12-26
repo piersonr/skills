@@ -2393,6 +2393,7 @@ class CodexHeadlessTests(unittest.TestCase):
                 ("Tier: routine (final tier pending)", None), ("Tier: substantial (pending CI)", "substantial"),
                 ("## Review tier:\n- [x] Routine", "routine"), ("**Tier:**\n\nHigh-stakes.", "high-stakes"),
                 ("Tier:\n- [ ] Routine\n- [x] Substantial\n- [x] High-stakes", "high-stakes"),
+                ("Tier: high-stakes\n```\nx", "high-stakes"), ("Tier: routine (pending final classification)", None),
                 ("Tier: routine, pending", None), ("Tier: routine; classification is still undecided", None), ("Tier: substantial \u2705", "substantial"), ("Tier: routine?", None),
                 ("Tier: substantial + tests", "substantial"), ("Tier: routine (pending decision)", None), ("| Tier | routine | TBD |", None),
                 ("````\n```\n````\nTier: high-stakes", "high-stakes"), ("```\n````\nTier: routine", "routine"),
@@ -2423,10 +2424,16 @@ class CodexHeadlessTests(unittest.TestCase):
                               ("Tier: critical", "critical"), ("Tier: substantial (CI pending)", None),
                               ("Tier: substantial (pending CI)", None), ("Tier: substantial, pending checks", None),
                               ("Tier: routine (tier TBD)", "routine (tier TBD)"),
-                              ("Tier: routine\n- ```\nTier: high-stakes", "a code block that does not end"), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
+                              ("Tier: routine\n- ```\nTier: high-stakes",
+                               "a code block that does not end; Tier: routine; Tier: high-stakes"),
+                              ("## Tier:\nChoose one:\n- [x] Routine\n- [ ] High-stakes",
+                               "Choose one:; - [x] Routine; - [ ] High-stakes"),
+                              ("Tier:\nHigh-stakes: login", "blank; High-stakes: login"),
+                              ("- [x] Routine", None), ("Tier: routine \u2192 TBD", "routine \u2192 TBD"),
                               ("## Tier\n- [x] Substantial\n\nTouches three modules", None), ("Tier: routine \u2192 substantial", "routine \u2192 substantial"),
                               ("Tier: routine or substantial", "routine or substantial"), ("Tier:", "blank"),
-                              ("Tier:\nRoutine cleanup of old files", "blank"), ("## Review tier:\n- [ ] Routine", "blank"),
+                              ("Tier:\nRoutine cleanup of old files", "blank; Routine cleanup of old files"),
+                              ("## Review tier:\n- [ ] Routine", "blank; - [ ] Routine"),
                               ("## Tier\n\nroutine", None), ("Tier: substantial (was routine)", None),
                               ("Tier: routine, not substantial", None), ("Tier: routine\nTier: TBD", "TBD"),
                               ("Tier: " + "x" * 5000, "x" * 5000), ("## Tier\n- [x] Substantial\n- [x] High-stakes", None), ("Tier: routine", None), ("No label here", None)):
@@ -2659,13 +2666,56 @@ class CodexHeadlessTests(unittest.TestCase):
         self.start()
         self.assertNotEqual(self.wait(0)["run_id"], first["run_id"])
 
-    def test_a_ticked_box_changed_under_a_heading_with_a_colon_is_noticed(self):
-        body = "## Review tier:\n\n- [%s] Routine\n- [%s] High-stakes\n"
-        self.write("pr-body", body % ("x", " "))
-        self.configure({"meanwhile": {"pr-body": body % (" ", "x")}})
-        self.start("--tier", "routine")
-        self.assertEqual(self.wait(4)["result"], "tier_raised")
-        self.assertEqual(self.posts(), [])
+    def test_a_changed_tier_box_is_noticed_before_the_post_and_after(self):
+        boxes = "- [%s] Routine\n- [%s] High-stakes\n"
+        for body in ("## Review tier:\n\n" + boxes, "## Review tier:\n\nChoose one:\n\n" + boxes):
+            with self.subTest(body=body):
+                before = len(self.posts())
+                self.write("pr-body", body % ("x", " "))
+                self.configure({"meanwhile": {"pr-body": body % (" ", "x")}})
+                self.start("--tier", "routine")
+                self.assertEqual(self.wait(4)["result"], "tier_raised")
+                self.assertEqual(len(self.posts()), before)
+                self.write("pr-body", body % ("x", " "))
+                self.configure({})
+                self.start("--tier", "routine")
+                self.assertEqual(self.wait(0)["result"], "reviewed")
+                self.write("pr-body", body % (" ", "x"))
+                self.assertEqual(self.wait(4)["result"], "tier_raised")
+                self.forget()
+
+    def test_status_does_not_depend_on_reviews_of_other_heads(self):
+        self.write("head", self.base)
+        self.write("base-sha", self.base)
+        self.start()
+        self.wait(0)
+        self.write("head", self.head)
+        self.start()
+        record = self.wait(0)["record"]
+        with open(record) as f:
+            runs = json.load(f)["unconfirmed"]
+        self.edit_record(record, unconfirmed=[dict(run, base_sha="c" * 40) for run in runs])
+        self.write("no-compare", "")
+        self.assertEqual(self.wait(0)["result"], "reviewed")
+
+    def test_a_shallow_checkout_needs_github_to_confirm_the_comparison(self):
+        shallow = os.path.join(self.root, "shallow")
+        self.git("clone", "-q", "--depth", "2", "file://" + self.checkout, shallow)
+        for merge_base, code in (("d" * 40, 4), (self.base, 0)):
+            self.write("merge-base", merge_base)
+            self.start("--folder", shallow, folder=False)
+            done = self.wait(code)
+            if code:
+                self.assertIn("fetch --unshallow", done["failure_note"])
+                self.assertEqual(self.codex_calls("exec"), [])
+
+    def test_the_fetch_leaves_submodules_alone(self):
+        helper, seen = self.load_helper(), []
+        with mock.patch.multiple(helper, run_quiet=lambda argv, **k: seen.append(argv), matching_remote=lambda *a: "up"):
+            with self.assertRaises(helper.OperationError):
+                helper.ensure_commits({"folder": ".", "expected_head_sha": self.head, "host": "h", "owner": "o",
+                                       "repo": "r", "number": 7}, self.base, "main")
+        self.assertIn("--no-recurse-submodules", [argv for argv in seen if argv[1] == "fetch"][0])
 
     def test_a_host_with_a_port_is_refused_before_a_review(self):
         with mock.patch.object(type(self), "URL", "https://ghe.example.com:8443/acme/widgets/pull/7"):
