@@ -16,7 +16,9 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -264,11 +266,11 @@ def read_text_file(path: Path, label: str) -> str:
         or lower_name in BLOCKED_CREDENTIAL_FILENAMES
         or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
     ):
-        raise PovError(f"Refusing to send credential-like {label}: {path}")
+        raise PovError(f"Refusing to send a credential-like {label}.")
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise PovError(f"Could not read {label} {path}: {exc}") from exc
+        raise PovError(f"Could not read {label}. Check the path, access and UTF-8 encoding.") from exc
 
 
 def contains_likely_secret(text: str) -> bool:
@@ -278,6 +280,105 @@ def contains_likely_secret(text: str) -> bool:
 def contains_hard_secret(text: str) -> bool:
     """Detect credentials that explicit context overrides must never bypass."""
     return any(pattern.search(text) for pattern in HARD_SECRET_PATTERNS)
+
+
+# Scan locally. Keep matches out of exceptions, diagnostics and request history.
+# Use bounded repetitions on untrusted text (up to 200 KiB by default).
+_FIELD_VALUE = r"""["']?\s*[:=]\s*["']?"""
+_LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
+PII_PATTERNS = {
+    "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
+    "social_security_number": re.compile(
+        r"(?<!\d)\d{3}[- ]\d{2}[- ]\d{4}(?!\d)"
+        r"|\b(?:ssn|social[ _-]security(?:[ _-]number)?)\b"
+        + _LABEL_VALUE + r"\d{9}\b",
+        re.I,
+    ),
+    "phone": re.compile(
+        r"(?<!\w)(?:\+?1[-. ]?)?(?:\(\d{3}\)[-. ]?\d{3}[-. ]?\d{4}"
+        r"|\d{3}[-. ]\d{3}[-. ]\d{4}"
+        # A dated build number (YYYYMMDDHH) can resemble a bare phone number.
+        r"|(?!(?<=build )20\d{2}(?:0[1-9]|1[0-2])[0-3]\d[0-2]\d)[2-9]\d{2}[2-9]\d{6})(?!\w)"
+        r"|(?<!\w)\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
+        r"|\b(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
+        + _LABEL_VALUE + r"\d(?:[-. ]?\d){6,14}\b",
+        re.I,
+    ),
+    "birth_date": re.compile(
+        r"\b(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b" + _LABEL_VALUE
+        + r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{8}|[a-z]{3,9} +\d{1,2},? +\d{4})\b",
+        re.I,
+    ),
+    "personal_name": re.compile(
+        r"(?:(?<![\w-])(?:name|contact)\b" + _FIELD_VALUE + r"|\bmy name is +)"
+        + r"(?-i:[A-Z][^\W\d_]{1,40} +[A-Z][^\W\d_]{1,40})\b"
+        r"|\b(?:(?:first|last|full|given|family|patient|customer|member|attendee)[ _-]?name|patient)\b"
+        + _FIELD_VALUE + r"(?!(?:null|none|redacted|removed|anonymous|unknown)\b)[^\W\d_]",
+        re.I,
+    ),
+    "personal_id": re.compile(
+        r"\b(?:mrn|medical[ _-]?record[ _-]?number|patient[ _-]?id|passport[ _-]?(?:number|no))\b"
+        + _FIELD_VALUE + r"(?=[\w-]{0,20}\d)[\w-]{3,}\b",
+        re.I,
+    ),
+    "street_address": re.compile(
+        r"\b\d{1,6} +(?:[\w.'-]{1,40} +){1,5}"
+        r"(?<!the )(?:street|st|avenue|ave|boulevard|blvd|drive|dr|road|rd|lane|ln|court|ct|way|place|pl)\b",
+        re.I,
+    ),
+    "home_directory": re.compile(r"(?<![\w.])(?:/(?:Users|home)/|[A-Z]:\\Users\\)[\w.-]+[/\\]"),
+}
+_CARD_CANDIDATE = re.compile(r"(?<!\w)\d(?:[ -]?\d){12,18}(?!\w)")
+_CARD_LABEL = re.compile(
+    r"""\b(?:(?:(?:credit|debit|payment)[ _-]?)?(?:card|cc)(?:[ _-]?(?:number|no|num))?|pan)"""
+    r"""["']?[\s:=#-]*["']?\Z""",
+    re.I,
+)
+
+
+def detect_pii(text: str) -> str | None:
+    """Return only the first category. Free-form names and indirect identifiers need review."""
+    # Decoding can both reveal and obscure matches. Always inspect the original first.
+    category = _scan_pii(text)
+    if category:
+        return category
+    normalized = unicodedata.normalize("NFKC", urllib.parse.unquote(text))
+    normalized = re.sub(r"[\u200b-\u200d\ufeff]", "", normalized)
+    return _scan_pii(normalized) if normalized != text else None
+
+
+def _scan_pii(text: str) -> str | None:
+    for category, pattern in PII_PATTERNS.items():
+        if pattern.search(text):
+            return category
+    for match in _CARD_CANDIDATE.finditer(text):
+        candidate = match.group()
+        # Unix times from 1 to 2 billion seconds (2001–2033) often pass Luhn
+        # in ms, µs or ns. Keep checking grouped digits and explicit card fields.
+        if (
+            len(candidate) in (13, 16, 19)
+            and candidate.startswith("1")
+            and candidate.isdecimal()
+            and not _CARD_LABEL.search(text, max(0, match.start() - 64), match.start())
+        ):
+            continue
+        digits = [int(c) for c in candidate if c.isdecimal()]
+        doubled = [2 * n for n in digits[-2::-2]]
+        total = sum(digits[-1::-2]) + sum(n - 9 if n > 9 else n for n in doubled)
+        if len(set(digits)) > 1 and total % 10 == 0:
+            return "payment_card"
+    return None
+
+
+def reject_pii(text: str) -> None:
+    category = detect_pii(text)
+    if category:
+        raise PovError(
+            f"Possible personal information detected ({category}). "
+            "Remove identifying details and check the revised input before sending.",
+            "pii_detected",
+            metadata={"category": category},
+        )
 
 
 def assemble_prompt(question: str, contexts: list[tuple[Path, str]]) -> str:
@@ -764,7 +865,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--allow-sensitive-context",
         action="store_true",
-        help="Override likely-secret detection after explicit user approval",
+        help="Override likely-secret detection after explicit user approval. PII remains blocked.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate without sending a request")
     parser.add_argument("--json", action="store_true", help="Reserve stdout for one JSON document")
@@ -900,6 +1001,9 @@ def _print_result(result: dict[str, Any], json_mode: bool) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    # Earlier validation errors can include the CLI model in JSON diagnostics.
+    if args.model:
+        reject_pii(args.model)
     if (
         args.max_context_bytes <= 0
         or args.max_completion_tokens <= 0
@@ -934,6 +1038,7 @@ def _run(args: argparse.Namespace) -> int:
             "Credential material detected; remove it before sending context.",
             "credential_detected",
         )
+    reject_pii(prompt)
     if contains_likely_secret(prompt) and not args.allow_sensitive_context:
         raise PovError(
             "Likely secret material detected; redact it or rerun only after explicit user approval "
@@ -969,6 +1074,8 @@ def _run(args: argparse.Namespace) -> int:
         or get_setting(MODEL_ENV_VARS[args.lineage], env_files)
         or DEFAULT_MODELS[args.lineage]
     )
+    if not args.model:
+        reject_pii(model)
     validate_model_lineage(args.lineage, model)
     payload = build_payload(
         model,
@@ -985,7 +1092,7 @@ def _run(args: argparse.Namespace) -> int:
             "retryable": False,
             **_base_metadata(args, model),
             "prompt_bytes": prompt_bytes,
-            "context_files": [str(path) for path, _ in contexts],
+            "context_files": [f"Evidence {i}" for i in range(1, len(contexts) + 1)],
             "provider_policy": payload["provider"],
         }
         if args.json:
@@ -1089,7 +1196,7 @@ def _error_result(exc: PovError, args: argparse.Namespace | None) -> dict[str, A
         "message": exc.message,
         "metadata": exc.metadata,
     }
-    if args is not None:
+    if args is not None and exc.diagnostic_code != "pii_detected":
         result["requested_lineage"] = getattr(args, "lineage", None)
         result["requested_model"] = exc.metadata.get("requested_model") or getattr(
             args, "model", None

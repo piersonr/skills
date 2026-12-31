@@ -929,6 +929,138 @@ class RequestPovTests(PovFixture):
         self.assertEqual(0, status)
         self.assertEqual("custom/model-alias", json.loads(stdout.getvalue())["requested_model"])
 
+    def test_pii_categories(self) -> None:
+        examples = {
+            "email": (
+                "qa+tag@example.invalid", "mailto:qa%40example.invalid",
+                "ｑａ＠example.invalid", "qa@\u200bexample.invalid",
+            ),
+            "phone": (
+                "(202) 555-0123", "+1-202-555-0123", "2025550123", "123-456-7890",
+                "+44 20 7946 0123", "mobile_number=0123456789",
+            ),
+            "social_security_number": ("000-12-3456", "SSN 000123456", '{"ssn": "000123456"}'),
+            "birth_date": ("DOB: 01/02/2000", '"dateOfBirth": "2000-01-02"'),
+            "personal_name": ("Name: Alex Example", "Full name: Test Person", '{"first_name":"Zoë"}'),
+            "personal_id": ("MRN: TEST-1234", "patient_id=99999"),
+            "street_address": ("123 Example Street", "12 North Test Rd."),
+            "home_directory": ("/Users/example/Desktop", "/home/tester/log", r"C:\Users\tester\file"),
+            "payment_card": ("4111 1111 1111 1111", "378282246310005"),
+        }
+        for category, samples in examples.items():
+            for index, sample in enumerate(samples):
+                with self.subTest(category=category, index=index):
+                    self.assertEqual(category, request_pov.detect_pii(sample))
+
+    def test_raw_and_normalized_inputs_are_both_screened(self) -> None:
+        # Percent decoding can remove an email boundary or replace a local-part character.
+        for sample in ("qa@example.invalid%31", "qa%ff@example.invalid", "qa%40example.invalid"):
+            status, stdout, stderr = self.invoke(
+                ["--model-class", "opus", "--prompt", sample, "--json", "--allow-sensitive-context"]
+            )
+            self.assertEqual(2, status)
+            self.assertEqual("pii_detected", json.loads(stdout)["diagnostic_code"])
+            self.assertNotIn("example.invalid", stdout + stderr)
+        self.assertEqual([], self.history_lines())
+
+    def test_dry_run_labels_never_include_paths(self) -> None:
+        directory = self.config_home / "private-directory"
+        directory.mkdir()
+        args = self.base_args("--dry-run")
+        for name in ("first-private-file", "second-private-file"):
+            evidence = directory / name
+            evidence.write_text("Review this plan", encoding="utf-8")
+            args.extend(["--context-file", str(evidence)])
+        for flags in ([], ["--json"]):
+            status, stdout, stderr = self.invoke(args + flags)
+            self.assertEqual(0, status)
+            self.assertNotIn("private-directory", stdout + stderr)
+            self.assertNotIn("private-file", stdout + stderr)
+            self.assertIn("Evidence 1", stdout)
+            self.assertIn("Evidence 2", stdout)
+            if flags:
+                self.assertEqual(["Evidence 1", "Evidence 2"], json.loads(stdout)["context_files"])
+        self.assertEqual([], self.history_lines())
+
+    def test_epoch_timestamps_are_not_cards(self) -> None:
+        # These millisecond, microsecond and nanosecond timestamps all pass Luhn.
+        for stamp in ("1700000000004", "1700000000000001", "1700000000000000004"):
+            self.assertIsNone(request_pov.detect_pii(stamp))
+            self.assertIsNone(request_pov.detect_pii(f'{{"timestamp":{stamp}}}'))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"card_number={stamp}"))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"ts={stamp}; card=4111111111111111"))
+
+    def test_payment_cards_still_block_at_timestamp_lengths(self) -> None:
+        for card in ("4222222222222", "5555555555554444", "4000000000000000006"):
+            self.assertEqual("payment_card", request_pov.detect_pii(card))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"timestamp={card}"))
+
+    def test_pii_blocks_before_settings_or_transport_even_with_override(self) -> None:
+        sample = "private-marker@example.invalid"
+        evidence = self.config_home / "private-file.txt"
+        evidence.write_text(sample, encoding="utf-8")
+        clean = self.config_home / "clean.txt"
+        clean.write_text("Release notes", encoding="utf-8")
+        sources = (
+            ["--prompt", sample],
+            ["--prompt-file", str(evidence)],
+            ["--prompt", "Review", "--context-file", str(clean), "--context-file", str(evidence)],
+            ["--prompt", "Review", "--model", sample],
+        )
+        with mock.patch.object(request_pov, "get_setting") as settings, mock.patch.object(
+            request_pov, "wait_for_response"
+        ) as transport:
+            for index, source in enumerate(sources):
+                for flags in ([], ["--dry-run", "--allow-sensitive-context"],
+                              ["--allow-sensitive-context"]):
+                    with self.subTest(source=index, flags=flags):
+                        status, stdout, stderr = self.invoke(
+                            ["--lineage", "anthropic", "--json", *source, *flags]
+                        )
+                        self.assertEqual(2, status)
+                        self.assertNotIn("private-marker", stdout + stderr)
+                        self.assertNotIn(evidence.name, stdout + stderr)
+                        result = json.loads(stdout)
+                        self.assertEqual("pii_detected", result["diagnostic_code"])
+                        self.assertEqual({"category": "email"}, result["metadata"])
+                        self.assertFalse(result["retryable"])
+            settings.assert_not_called()
+            transport.assert_not_called()
+        self.assertEqual([], self.history_lines())
+
+    def test_other_input_errors_do_not_echo_personal_data(self) -> None:
+        marker = "private-marker@example.invalid"
+        cases = (
+            self.base_args("--model", marker, "--max-context-bytes", "1"),
+            self.base_args("--model", marker, "--caller-lineage", "anthropic"),
+            self.base_args("--context-file", str(self.config_home / marker)),
+        )
+        for index, args in enumerate(cases):
+            with self.subTest(index=index):
+                status, stdout, stderr = self.invoke([*args, "--json", "--dry-run"])
+                self.assertEqual(2, status)
+                self.assertNotIn("private-marker", stdout + stderr)
+
+    def test_pii_in_configured_model_is_not_echoed(self) -> None:
+        with mock.patch.dict(os.environ, {"POV_ANTHROPIC_MODEL": "private-marker@example.invalid"}):
+            status, stdout, stderr = self.invoke(self.base_args())
+        self.assertEqual(2, status)
+        self.assertIn("pii_detected", stderr)
+        self.assertNotIn("private-marker", stdout + stderr)
+        self.assertEqual([], self.history_lines())
+
+    def test_project_context_is_allowed(self) -> None:
+        question = (
+            "Review the nonpublic release of 17 PRs on 2025-04-09 at 12:30:00. "
+            "Issue DEV-1234, SHA 91a1234567890abc, version 3.12.1, port 8443. "
+            "Build 2025040901. 17 PRs are on the way. QA 13/14, ID 4111111111111112. Test first_name: [redacted]. "
+            "The change touches email, phone and birth date fields. "
+            "Package tool@1.2.3. See https://example.invalid/users/12345/profile."
+        )
+        status, stdout, _ = self.invoke(["--model-class", "opus", "--prompt", question, "--json"])
+        self.assertEqual(0, status)
+        self.assertEqual("Useful POV", json.loads(stdout)["pov"])
+
     def test_secret_and_oversized_context_protections(self) -> None:
         with self.assertRaises(request_pov.PovError) as secret_error:
             request_pov.run(

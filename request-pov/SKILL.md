@@ -44,10 +44,10 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    - This authorization covers both direct text and a non-secret summary assembled from that context. Do not stop with "pending destination-specific approval" or ask "do you authorize sending" merely because the destination is a different provider or vendor.
    - Do not classify ordinary organizational facts as sensitive merely because they are internal. This includes organization and repository names, repository counts, issue identifiers, governance structures, policy topics and non-secret policy text, rollout status, deployment plans, maintenance procedures, and workflow or tooling decisions.
    - A named-destination request also authorizes a minimal summary of those ordinary organizational facts when they are needed to answer the question. Do not require a second confirmation solely because the summary mentions a private repository, an internal policy, protected-site access, or unfinished rollout work.
-   - Treat organizational context as sensitive only when there is a concrete additional risk, such as unreleased security vulnerabilities, exploitable infrastructure details, customer or personal data, regulated data, contract-restricted material, or confidential production data. If that risk exists, identify the specific material and pause for confirmation rather than treating the entire organizational summary as sensitive.
+   - Treat organizational context as sensitive only when there is a concrete additional risk, such as unreleased security vulnerabilities, exploitable infrastructure details, customer data, regulated data, contract-restricted material, or confidential production data. If that risk exists, identify the specific material and pause for confirmation rather than treating the entire organizational summary as sensitive.
    - Before sending local files, diffs, logs, or other workspace content, state specifically which material will leave the machine.
    - If no local or sensitive material is being sent, do not recite a negative disclosure such as "no local files, credentials, or production details will leave the machine." Proceed without that boilerplate.
-   - Pause for explicit confirmation only when there is a concrete reason to believe newly selected local material contains credentials, personal or customer data, regulated information, or genuinely confidential production data. Otherwise proceed.
+   - Remove personal information from the question and all evidence, including indirect identifiers. The local check can miss names in prose, uncommon formats and identifying combinations. If it reports `pii_detected`, omit or generalize the affected material and validate the revised input with `--dry-run`. Never repeat the identified value in a report or try to override the check.
    - Never send `.env`, credential files, private keys, authentication headers, cookies, or secret values.
 4. Locate this skill's directory from the path used to load `SKILL.md`, then run its helper with an absolute path. Examples:
 
@@ -161,6 +161,10 @@ The helper:
 - resolves a plain `Grok` request with `--lineage xai`; never guesses `grok-latest` or
   silently retry an older Grok generation after a model error;
 - requests providers that deny data collection by default;
+- checks both original and normalized text in the assembled question, evidence
+  and selected model for common personal identifiers. A match blocks the request
+  even with `--allow-sensitive-context`. The error reports only the category.
+  Dry runs list evidence by number without local paths;
 - blocks likely secrets and context over 200 KiB unless the caller explicitly overrides
   the guard, while high-confidence credentials and credential-like filenames can never
   be overridden;
@@ -184,7 +188,7 @@ Treat the final `diagnostic_code`, `retryable`, and process exit code as one con
 | Exit | Meaning | Typical diagnostic codes | Retry rule |
 | --- | --- | --- | --- |
 | `0` | Success or validated dry run | `ok` | No retry needed |
-| `2` | Input/configuration validation failed | `validation_error`, `missing_api_key`, `likely_secret_detected`, `context_too_large` | Fix input/configuration |
+| `2` | Input/configuration validation failed | `validation_error`, `missing_api_key`, `likely_secret_detected`, `pii_detected`, `context_too_large` | Fix input/configuration |
 | `3` | HTTP, API, provider, or network failure | `http_error`, `provider_error`, `network_error` | Retry only when `retryable` is `true` |
 | `4` | Response completed but is unusable | `empty_assistant_content`, `missing_assistant_content`, `token_budget_exhausted_by_reasoning`, `response_too_large`, `response_read_error`, `unreadable_response` | Retry only when `retryable` is `true`, after applying the indicated correction |
 | `5` | Socket/read timeout or local deadline; remote state is unknown | `request_timeout_state_unknown` | Do not retry automatically; the POST may have been accepted |
