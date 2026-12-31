@@ -286,8 +286,11 @@ def contains_hard_secret(text: str) -> bool:
 # Use bounded repetitions on untrusted text (up to 200 KiB by default).
 _FIELD_VALUE = r"""["']?\s*[:=]\s*["']?"""
 _LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
-# Ignore only the service account prefix in SCP-style Git URLs when checking email.
-_GIT_REMOTE_USER = re.compile(r"(?<![\w.+%-])git@(?=[\w.-]{1,253}:[\w.-]{1,100}/)")
+# Exempt only the service account prefix in SCP-style and SSH Git URLs.
+_GIT_REMOTE_USER = re.compile(
+    r"(?<![\w.+%-])git@(?=[\w.-]{1,253}:[\w.-]{1,100}/)"
+    r"|(?<=ssh://)git@(?=[\w.-]{1,253}/)"
+)
 PII_PATTERNS = {
     "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
     "social_security_number": re.compile(
@@ -301,10 +304,10 @@ PII_PATTERNS = {
         r"|\d{3}[-. ]\d{3}[-. ]\d{4}"
         # Exclude common 32-bit integer limits and dated builds from bare numbers.
         # Explicit phone fields below still take precedence.
-        r"|(?!(?:2147483647|4294967295)\b)"
+        r"|(?!(?:214748364[78]|429496729[56])\b)"
         r"(?!(?<=build )20\d{2}(?:0[1-9]|1[0-2])[0-3]\d[0-2]\d)[2-9]\d{2}[2-9]\d{6})(?!\w)"
         # A date on an added diff line also has a leading plus.
-        r"|(?<!\w)(?!^\+20\d{2}-?(?:0[1-9]|1[0-2])-?[0-3]\d\b)"
+        r"|(?<!\w)(?!^\+(?:19|20)\d{2}[-.]?(?:0[1-9]|1[0-2])[-.]?[0-3]\d\b)"
         r"\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
         r"|\b(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
         + _LABEL_VALUE + r"\d(?:[-. ]?\d){6,14}\b",
@@ -317,7 +320,7 @@ PII_PATTERNS = {
     ),
     "personal_name": re.compile(
         # A lowercase YAML 'name' key commonly describes a job or step.
-        r"""(?:(?<![\w-])(?:(?-i:Name)|["']name["']|contact|name(?==))""" + _FIELD_VALUE
+        r"""(?:(?<![\w-])(?:(?-i:Name|NAME)|["']name["']|contact|name(?=[ \t]*=))""" + _FIELD_VALUE
         + r"|\bmy name is +)"
         + r"(?-i:[A-Z][^\W\d_]{1,40} +[A-Z][^\W\d_]{1,40})\b"
         r"|\b(?:(?:first|last|full|given|family|patient|customer|member|attendee)[ _-]?name|patient)\b"
@@ -330,14 +333,13 @@ PII_PATTERNS = {
         re.I,
     ),
     "street_address": re.compile(
-        r"\b\d{1,6} +(?:"
-        r"(?:[\w.'-]{1,40} +){1,5}(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
-        # Require a proper name before suffixes that double as ordinary words.
-        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){1,5}(?:drive|road|court|way|place))\b",
+        # Exclude common prose constructions without assuming title case.
+        r"\b\d{1,6} +(?:(?!(?:in|the|same|are|can)\b)[\w.'-]{1,40} +){1,5}"
+        r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl|drive|road|court|way|place)\b",
         re.I,
     ),
     "home_directory": re.compile(
-        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+))[\w.-]+"
+        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+|/(?:mnt/)?[a-z]/users/))[\w.-]+"
     ),
 }
 # Check every plausible length and overlapping start. A greedy run can swallow
@@ -346,6 +348,8 @@ _CARD_CANDIDATES = tuple(
     re.compile(rf"(?<!\w)(?=(\d(?:[ -]?\d){{{length - 1}}})(?!\w))")
     for length in range(13, 20)
 )
+# For unlabeled, separated numbers, distinguish card layouts from numeric tables.
+_CARD_GROUPS = re.compile(r"(?:\d{4}[ -]){3}\d{1,4}(?:[ -]\d{1,3})?|\d{4}[ -]\d{6}[ -]\d{4,5}")
 _CARD_LABEL = re.compile(
     r"""\b(?:(?:(?:credit|debit|payment)[ _-]?)?(?:card|cc)(?:[ _-]?(?:number|no|num))?|pan)"""
     r"""["']?[\s:=#-]*["']?\Z""",
@@ -371,15 +375,14 @@ def _scan_pii(text: str) -> str | None:
             return category
     for match in (m for pattern in _CARD_CANDIDATES for m in pattern.finditer(text)):
         candidate = match.group(1)
-        # Unix times from 1 to 2 billion seconds (2001–2033) often pass Luhn
-        # in ms, µs or ns. Keep checking grouped digits and explicit card fields.
-        if (
-            len(candidate) in (13, 16, 19)
-            and candidate.startswith("1")
-            and candidate.isdecimal()
-            and not _CARD_LABEL.search(text, max(0, match.start() - 64), match.start())
-        ):
-            continue
+        if not _CARD_LABEL.search(text, max(0, match.start() - 64), match.start()):
+            if candidate.isdecimal():
+                # Unix times from 1 to 2 billion seconds (2001–2033) often pass
+                # Luhn in ms, µs or ns.
+                if len(candidate) in (13, 16, 19) and candidate.startswith("1"):
+                    continue
+            elif not _CARD_GROUPS.fullmatch(candidate):
+                continue
         digits = [int(c) for c in candidate if c.isdecimal()]
         doubled = [2 * n for n in digits[-2::-2]]
         total = sum(digits[-1::-2]) + sum(n - 9 if n > 9 else n for n in doubled)

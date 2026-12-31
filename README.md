@@ -111,6 +111,9 @@ evidence by number to keep local paths out of the output.
 The helper checks both original and normalized text. To avoid mistaking
 Unix timestamps for payment cards, the card check skips ungrouped 13-, 16-
 and 19-digit numbers starting with 1 unless it recognizes a card label.
+For separated numbers without labels it checks common card groupings.
+A lowercase YAML `name:` field can describe a job or a person. Check those
+fields manually.
 
 Review the text yourself before sharing. Patterns can flag harmless values
 and miss names in prose, unusual formats and identifying combinations.
