@@ -290,8 +290,8 @@ def contains_hard_secret(text: str) -> bool:
 
 # Scan locally. Keep matches out of exceptions, diagnostics and request history.
 # Use bounded repetitions on untrusted text (up to 200 KiB by default).
-# A column prefix can end with an underscore, which is not a regex word boundary.
-_FIELD_START = r"(?:\b|(?<=_))"
+# Recognize snake_case and camelCase prefixes even under re.I.
+_FIELD_START = r"(?:\b|(?<=_)|(?-i:(?<=[a-z])(?=[A-Z])))"
 _FIELD_VALUE = r"""["']?(?:\*\*)?\s*[:=](?:\*\*)?\s*["']?"""
 _LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
 # Exempt only the service account prefix in SCP-style and SSH Git URLs.
@@ -304,7 +304,7 @@ _GIT_REMOTE_USER = re.compile(
 _STREET_WORD = r"(?!(?-i:in|the|same|are|can|is|a|this|that)\b)[\w.'-]{1,40}"
 # Context matters for bare numbers. Never exempt a whole URL or line.
 _TECHNICAL_NUMBER_PREFIX = re.compile(
-    r"""(?:/actions/runs/|#(?:issuecomment|discussion_r)-?"""
+    r"""(?:/actions/runs/(?:\d+/job/)?|#(?:issuecomment-|discussion_r|pullrequestreview-)"""
     r"""|(?:\b|_)bytes?["']?\s*[:=]\s*["']?)\Z""", re.I
 )
 _BREAKPOINT_PREFIX = re.compile(r"\bbreakpoints?[\s:=]+\Z", re.I)
@@ -339,15 +339,17 @@ PII_PATTERNS = {
         # A lowercase YAML 'name' key commonly describes a job or step.
         r"""(?:(?<![\w-])(?:(?-i:Name|NAME)|["']name["']|contact|name(?=[ \t]*=))""" + _FIELD_VALUE
         + r"|\bmy name is +)"
-        + r"[^\W\d_](?:[^\W\d_]|['’-]){1,40} +(?:[^\W\d_]\.? +)?"
-        r"[^\W\d_](?:[^\W\d_]|['’-]){1,40}\b"
+        # Generic labels also appear in code and prose. Preserve accented initials.
+        + r"(?-i:(?![a-z]))[^\W\d_](?:[^\W\d_]|['’-]){1,40} +(?:[^\W\d_]\.? +)?"
+        r"(?-i:(?![a-z]))[^\W\d_](?:[^\W\d_]|['’-]){1,40}\b"
         r"|" + _FIELD_START
+        # Limit the slug exception to a quoted GitHub-style full_name field.
+        + r'(?!(?<=")full_name"\s*:\s*"(?-i:[a-z0-9_.-]+/[a-z0-9_.-]+)")'
         + r"(?:(?:first|last|(?<!repository_)(?<!repo_)full|given|family|patient|customer|member|attendee)"
         r"[ _-]?name|patient)\b" + _FIELD_VALUE
-        # Exclude schema types, model field calls and owner/repository slugs.
+        # Only recognize model field constructors, not parenthesized personal notes.
         + r"(?!(?:null|none|redacted|removed|anonymous|unknown|str|string|optional|varchar|nvarchar|text)\b)"
-        r"(?!(?:\w+\.){0,4}\w+\()"
-        r"(?![\w.-]+/[\w.-]+\b)[^\W\d_]",
+        r"(?!models\.\w+Field\()[^\W\d_]",
         re.I,
     ),
     "personal_id": re.compile(

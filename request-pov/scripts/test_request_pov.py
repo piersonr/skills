@@ -970,10 +970,23 @@ class RequestPovTests(PovFixture):
                 with self.subTest(category=category, index=index):
                     self.assertEqual(category, request_pov.detect_pii(value))
 
+    def test_specific_labels_keep_screening_ambiguous_values(self) -> None:
+        for sample in (
+            "patient_name: Smith/Jones", "patient: Example(45M)", "first_name: Zoe(she/her)",
+            "userFirstName: Zoe", "full_name: Smith/Jones", '"full_name": "Smith/Jones"',
+            '"patient_name": "smith/jones"', "last_name: Example(30)",
+        ):
+            self.assertEqual("personal_name", request_pov.detect_pii(sample))
+        self.assertEqual("social_security_number", request_pov.detect_pii("userSsn=000123456"))
+        self.assertEqual("birth_date", request_pov.detect_pii("patientDob: 2000-01-02"))
+        self.assertEqual("phone", request_pov.detect_pii('"id": 2345678901'))
+
     def test_technical_fields_do_not_hide_nearby_personal_fields(self) -> None:
         examples = (
             "https://github.com/o/r/actions/runs/5298725240",
             "https://github.com/o/r/pull/1#issuecomment-2345678901",
+            "https://github.com/o/r/pull/1#pullrequestreview-2345678901",
+            "https://github.com/o/r/actions/runs/123/job/2345678901",
             "max_bytes = 8589934592", "breakpoints 375 768 1024",
             "The host has a 500 GB drive", "Is there 1 more way to do this?",
             "last_name = models.CharField(max_length=30)", "first_name: varchar(20)",
@@ -1031,6 +1044,8 @@ class RequestPovTests(PovFixture):
         samples = (
             "Run 3 tests in the same way", "2 steps in the right place",
             "5 engineers can drive", "17 PRs are in place", "Repository name: Project Atlas",
+            "const name = await getName();", '{"name": "my package"}',
+            "Contact: the support team", "my name is not important",
             "- name: Run Tests", "name: Build Release", "name: Unit Tests",
             "first_name: string", "full_name: str", "git@github.com:org/repo.git",
             "INT32_MAX = 2147483647", "UINT32_MAX = 4294967295",
