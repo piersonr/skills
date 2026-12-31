@@ -291,6 +291,9 @@ _GIT_REMOTE_USER = re.compile(
     r"(?<![\w.+%-])git@(?=[\w.-]{1,253}:[\w.-]{1,100}/)"
     r"|(?<=ssh://)git@(?=[\w.-]{1,253}/)"
 )
+# A lowercase function word typically signals prose. Match whole words only
+# so a street named "The Avenue" or "Blythe Street" is still screened.
+_STREET_WORD = r"(?!(?-i:in|the|same|are|can|is|a|this|that)\b)[\w.'-]{1,40}"
 PII_PATTERNS = {
     "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
     "social_security_number": re.compile(
@@ -334,11 +337,11 @@ PII_PATTERNS = {
     ),
     "street_address": re.compile(
         r"\b\d{1,6} +(?:"
-        r"(?:[\w.'-]{1,40} +){1,5}(?<!(?-i:the ))"
+        rf"(?:{_STREET_WORD} +){{1,5}}"
         r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
         # Common verbs and nouns as suffixes need a short name or stronger
         # evidence (capitalized or numbered components before the final word).
-        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}[\w.'-]{1,40} +"
+        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}" + _STREET_WORD + r" +"
         r"(?:drive|road|court|way|place))\b",
         re.I,
     ),

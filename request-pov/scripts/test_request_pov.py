@@ -972,7 +972,7 @@ class RequestPovTests(PovFixture):
         for field in ('name = "Alex Example"', 'NAME: Alex Example'):
             self.assertEqual("personal_name", request_pov.detect_pii(field))
         for address in ("123 main road", "42 maple drive", "12 Old mill road",
-                        "12 The Avenue", "5 The Street", "14 The Drive"):
+                        "12 The Avenue", "5 The Street", "14 The Drive", "42 Blythe Street"):
             self.assertEqual("street_address", request_pov.detect_pii(address))
         for path in ("/mnt/c/Users/example/file", "/c/Users/example", "/cygdrive/c/Users/example"):
             self.assertEqual("home_directory", request_pov.detect_pii(path))
@@ -991,6 +991,8 @@ class RequestPovTests(PovFixture):
             "INT32_MIN = -2147483648", "4294967296", "ssh://git@github.com/org/repo.git",
             "3 people crossed the street", "2 cars in the lane",
             "Phase 2 will take place", "Fix 2 bugs this way", "In 2025 we took a different road",
+            "Leave version 2 in place", "Is option 2 the way to go?",
+            "Options 1 and 2 are way faster", "3 jobs in one lane", "2 cars in each lane",
         )
         for sample in samples:
             with self.subTest(sample=sample):
