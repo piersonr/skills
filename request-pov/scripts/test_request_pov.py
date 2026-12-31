@@ -952,6 +952,54 @@ class RequestPovTests(PovFixture):
                 with self.subTest(category=category, index=index):
                     self.assertEqual(category, request_pov.detect_pii(sample))
 
+    def test_unicode_and_prefixed_personal_fields(self) -> None:
+        examples = {
+            "phone": ["202\u2011555\u20110123", "user_mobile=0123456789"],
+            "social_security_number": ["000\u201312\u20133456", "user_ssn=000123456"],
+            "payment_card": ["4111\u20141111\u20141111\u20141111"],
+            "birth_date": ["patient_dob: 2000-01-02"],
+            "personal_id": ["clinic_patient_id=99999"],
+            "personal_name": [
+                "customer_first_name: Zoe", 'name = "Alex-Jane Example"',
+                "Name: Alex O'Example", "Name: Alex O’Example", "Name: Alex J. Example",
+                "Name: Émile Example", "**Name:** Alex Example", "**Name**: Alex Example",
+            ],
+        }
+        for category, values in examples.items():
+            for index, value in enumerate(values):
+                with self.subTest(category=category, index=index):
+                    self.assertEqual(category, request_pov.detect_pii(value))
+
+    def test_technical_fields_do_not_hide_nearby_personal_fields(self) -> None:
+        examples = (
+            "https://github.com/o/r/actions/runs/5298725240",
+            "https://github.com/o/r/pull/1#issuecomment-2345678901",
+            "max_bytes = 8589934592", "breakpoints 375 768 1024",
+            "The host has a 500 GB drive", "Is there 1 more way to do this?",
+            "last_name = models.CharField(max_length=30)", "first_name: varchar(20)",
+            '"full_name": "acme/widgets"', "repository_full_name: Example Project",
+        )
+        for sample in examples:
+            with self.subTest(sample=sample):
+                self.assertIsNone(request_pov.detect_pii(sample))
+                self.assertEqual("phone", request_pov.detect_pii(sample + " phone=2025550123"))
+                self.assertEqual("personal_name", request_pov.detect_pii(sample + " first_name: Zoe"))
+
+    def test_context_file_errors_use_safe_numbers(self) -> None:
+        clean = self.config_home / "valid.txt"
+        clean.write_text("Review", encoding="utf-8")
+        for name in ("private-missing.txt", "private-credential.key", "private-unreadable.txt"):
+            path = self.config_home / name
+            if name.endswith("unreadable.txt"):
+                path.write_bytes(b"\xff")
+            status, stdout, stderr = self.invoke(self.base_args(
+                "--context-file", str(clean), "--context-file", str(path), "--dry-run", "--json"
+            ))
+            self.assertEqual(2, status)
+            self.assertIn("context file 2", json.loads(stdout)["message"])
+            self.assertNotIn("private-", stdout + stderr)
+            self.assertNotIn(str(self.config_home), stdout + stderr)
+
     def test_adjacent_numeric_fields_do_not_hide_payment_cards(self) -> None:
         for number in ("4111 1111 1111 1111", "4111111111111111"):
             for line in (f"card={number} 12/30", f"{number} 123", f"12 {number}"):

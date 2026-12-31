@@ -269,8 +269,14 @@ def read_text_file(path: Path, label: str) -> str:
         raise PovError(f"Refusing to send a credential-like {label}.")
     try:
         return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise PovError(f"Could not read {label}. Check the path, access and UTF-8 encoding.") from exc
+    except FileNotFoundError as exc:
+        raise PovError(f"Could not find {label}. Check the path.") from exc
+    except PermissionError as exc:
+        raise PovError(f"Permission denied reading {label}. Check file access.") from exc
+    except UnicodeError as exc:
+        raise PovError(f"Could not decode {label}. Use UTF-8 text.") from exc
+    except OSError as exc:
+        raise PovError(f"Could not read {label}. Check the file and its permissions.") from exc
 
 
 def contains_likely_secret(text: str) -> bool:
@@ -284,7 +290,9 @@ def contains_hard_secret(text: str) -> bool:
 
 # Scan locally. Keep matches out of exceptions, diagnostics and request history.
 # Use bounded repetitions on untrusted text (up to 200 KiB by default).
-_FIELD_VALUE = r"""["']?\s*[:=]\s*["']?"""
+# A column prefix can end with an underscore, which is not a regex word boundary.
+_FIELD_START = r"(?:\b|(?<=_))"
+_FIELD_VALUE = r"""["']?(?:\*\*)?\s*[:=](?:\*\*)?\s*["']?"""
 _LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
 # Exempt only the service account prefix in SCP-style and SSH Git URLs.
 _GIT_REMOTE_USER = re.compile(
@@ -294,11 +302,17 @@ _GIT_REMOTE_USER = re.compile(
 # A lowercase function word typically signals prose. Match whole words only
 # so a street named "The Avenue" or "Blythe Street" is still screened.
 _STREET_WORD = r"(?!(?-i:in|the|same|are|can|is|a|this|that)\b)[\w.'-]{1,40}"
+# Context matters for bare numbers. Never exempt a whole URL or line.
+_TECHNICAL_NUMBER_PREFIX = re.compile(
+    r"""(?:/actions/runs/|#(?:issuecomment|discussion_r)-?"""
+    r"""|(?:\b|_)bytes?["']?\s*[:=]\s*["']?)\Z""", re.I
+)
+_BREAKPOINT_PREFIX = re.compile(r"\bbreakpoints?[\s:=]+\Z", re.I)
 PII_PATTERNS = {
     "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
     "social_security_number": re.compile(
         r"(?<!\d)\d{3}[- ]\d{2}[- ]\d{4}(?!\d)"
-        r"|\b(?:ssn|social[ _-]security(?:[ _-]number)?)\b"
+        r"|" + _FIELD_START + r"(?:ssn|social[ _-]security(?:[ _-]number)?)\b"
         + _LABEL_VALUE + r"\d{9}\b",
         re.I,
     ),
@@ -312,12 +326,12 @@ PII_PATTERNS = {
         # A date on an added diff line also has a leading plus.
         r"|(?<!\w)(?!^\+(?:19|20)\d{2}[-.]?(?:0[1-9]|1[0-2])[-.]?[0-3]\d\b)"
         r"\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
-        r"|\b(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
+        r"|" + _FIELD_START + r"(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
         + _LABEL_VALUE + r"\d(?:[-. ]?\d){6,14}\b",
         re.I | re.M,
     ),
     "birth_date": re.compile(
-        r"\b(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b" + _LABEL_VALUE
+        _FIELD_START + r"(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b" + _LABEL_VALUE
         + r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{8}|[a-z]{3,9} +\d{1,2},? +\d{4})(?:\b|T\d{2}:)",
         re.I,
     ),
@@ -325,13 +339,19 @@ PII_PATTERNS = {
         # A lowercase YAML 'name' key commonly describes a job or step.
         r"""(?:(?<![\w-])(?:(?-i:Name|NAME)|["']name["']|contact|name(?=[ \t]*=))""" + _FIELD_VALUE
         + r"|\bmy name is +)"
-        + r"(?-i:[A-Z][^\W\d_]{1,40} +[A-Z][^\W\d_]{1,40})\b"
-        r"|\b(?:(?:first|last|full|given|family|patient|customer|member|attendee)[ _-]?name|patient)\b"
-        + _FIELD_VALUE + r"(?!(?:null|none|redacted|removed|anonymous|unknown|str|string|optional)\b)[^\W\d_]",
+        + r"[^\W\d_](?:[^\W\d_]|['’-]){1,40} +(?:[^\W\d_]\.? +)?"
+        r"[^\W\d_](?:[^\W\d_]|['’-]){1,40}\b"
+        r"|" + _FIELD_START
+        + r"(?:(?:first|last|(?<!repository_)(?<!repo_)full|given|family|patient|customer|member|attendee)"
+        r"[ _-]?name|patient)\b" + _FIELD_VALUE
+        # Exclude schema types, model field calls and owner/repository slugs.
+        + r"(?!(?:null|none|redacted|removed|anonymous|unknown|str|string|optional|varchar|nvarchar|text)\b)"
+        r"(?!(?:\w+\.){0,4}\w+\()"
+        r"(?![\w.-]+/[\w.-]+\b)[^\W\d_]",
         re.I,
     ),
     "personal_id": re.compile(
-        r"\b(?:mrn|medical[ _-]?record[ _-]?number|patient[ _-]?id|passport[ _-]?(?:number|no))\b"
+        _FIELD_START + r"(?:mrn|medical[ _-]?record[ _-]?number|patient[ _-]?id|passport[ _-]?(?:number|no))\b"
         + _FIELD_VALUE + r"(?=[\w-]{0,20}\d)[\w-]{3,}\b",
         re.I,
     ),
@@ -341,7 +361,8 @@ PII_PATTERNS = {
         r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
         # Common verbs and nouns as suffixes need a short name or stronger
         # evidence (capitalized or numbered components before the final word).
-        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}" + _STREET_WORD + r" +"
+        r"|(?!(?:[kmgt]i?b +drive|more +way)\b)"
+        r"(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}" + _STREET_WORD + r" +"
         r"(?:drive|road|court|way|place))\b",
         re.I,
     ),
@@ -372,13 +393,21 @@ def detect_pii(text: str) -> str | None:
         return category
     normalized = unicodedata.normalize("NFKC", urllib.parse.unquote(text))
     normalized = re.sub(r"[\u200b-\u200d\ufeff]", "", normalized)
+    normalized = re.sub(r"[\u2010-\u2015\u2212]", "-", normalized)
     return _scan_pii(normalized) if normalized != text else None
 
 
 def _scan_pii(text: str) -> str | None:
     for category, pattern in PII_PATTERNS.items():
         target = _GIT_REMOTE_USER.sub(" ", text) if category == "email" else text
-        if pattern.search(target):
+        for match in pattern.finditer(target):
+            if category == "phone":
+                start = match.start()
+                prefix = target[max(0, start - 64):start]
+                if match.group().isdecimal() and _TECHNICAL_NUMBER_PREFIX.search(prefix):
+                    continue
+                if re.fullmatch(r"\d{3} \d{3} \d{4}", match.group()) and _BREAKPOINT_PREFIX.search(prefix):
+                    continue
             return category
     for match in (m for pattern in _CARD_CANDIDATES for m in pattern.finditer(text)):
         candidate = match.group(1)
@@ -1051,8 +1080,8 @@ def _run(args: argparse.Namespace) -> int:
         raise PovError("The question is empty")
 
     contexts = [
-        (path.resolve(), read_text_file(path.resolve(), "context file"))
-        for path in args.context_file
+        (path.resolve(), read_text_file(path.resolve(), f"context file {index}"))
+        for index, path in enumerate(args.context_file, start=1)
     ]
     prompt = assemble_prompt(question, contexts)
     prompt_bytes = len(prompt.encode("utf-8"))
