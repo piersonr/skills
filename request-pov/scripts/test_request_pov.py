@@ -952,6 +952,35 @@ class RequestPovTests(PovFixture):
                 with self.subTest(category=category, index=index):
                     self.assertEqual(category, request_pov.detect_pii(sample))
 
+    def test_adjacent_numeric_fields_do_not_hide_payment_cards(self) -> None:
+        for number in ("4111 1111 1111 1111", "4111111111111111"):
+            for line in (f"card={number} 12/30", f"{number} 123", f"12 {number}"):
+                self.assertEqual("payment_card", request_pov.detect_pii(line))
+
+    def test_personal_fields_in_logs(self) -> None:
+        for path in ("HOME=/Users/example", "cd /home/tester", r"C:\\Users\\example\\file",
+                     "C:/Users/example/", r"c:\users\example", "file:///Users/example/file"):
+            self.assertEqual("home_directory", request_pov.detect_pii(path))
+        self.assertEqual("birth_date", request_pov.detect_pii("DOB: 2000-03-03T00:00:00Z"))
+        self.assertEqual("personal_name", request_pov.detect_pii('{"name": "Alex Example"}'))
+        self.assertEqual("phone", request_pov.detect_pii("phone=2147483647"))
+        self.assertEqual("email", request_pov.detect_pii("git@example.invalid"))
+        self.assertEqual("email", request_pov.detect_pii("git@host.invalid:org/repo qa@example.invalid"))
+        self.assertEqual("street_address", request_pov.detect_pii("42 Example Way"))
+
+    def test_ordinary_code_and_prose_are_allowed(self) -> None:
+        samples = (
+            "Run 3 tests in the same way", "2 steps in the right place",
+            "5 engineers can drive", "17 PRs are in place", "Repository name: Project Atlas",
+            "- name: Run Tests", "name: Build Release", "name: Unit Tests",
+            "first_name: string", "full_name: str", "git@github.com:org/repo.git",
+            "INT32_MAX = 2147483647", "UINT32_MAX = 4294967295",
+            "@@ change @@\n+2025-04-09 release", "+20250409",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertIsNone(request_pov.detect_pii(sample))
+
     def test_raw_and_normalized_inputs_are_both_screened(self) -> None:
         # Percent decoding can remove an email boundary or replace a local-part character.
         for sample in ("qa@example.invalid%31", "qa%ff@example.invalid", "qa%40example.invalid"):

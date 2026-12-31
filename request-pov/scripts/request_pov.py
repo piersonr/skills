@@ -286,6 +286,8 @@ def contains_hard_secret(text: str) -> bool:
 # Use bounded repetitions on untrusted text (up to 200 KiB by default).
 _FIELD_VALUE = r"""["']?\s*[:=]\s*["']?"""
 _LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
+# Ignore only the service account prefix in SCP-style Git URLs when checking email.
+_GIT_REMOTE_USER = re.compile(r"(?<![\w.+%-])git@(?=[\w.-]{1,253}:[\w.-]{1,100}/)")
 PII_PATTERNS = {
     "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
     "social_security_number": re.compile(
@@ -297,23 +299,29 @@ PII_PATTERNS = {
     "phone": re.compile(
         r"(?<!\w)(?:\+?1[-. ]?)?(?:\(\d{3}\)[-. ]?\d{3}[-. ]?\d{4}"
         r"|\d{3}[-. ]\d{3}[-. ]\d{4}"
-        # A dated build number (YYYYMMDDHH) can resemble a bare phone number.
-        r"|(?!(?<=build )20\d{2}(?:0[1-9]|1[0-2])[0-3]\d[0-2]\d)[2-9]\d{2}[2-9]\d{6})(?!\w)"
-        r"|(?<!\w)\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
+        # Exclude common 32-bit integer limits and dated builds from bare numbers.
+        # Explicit phone fields below still take precedence.
+        r"|(?!(?:2147483647|4294967295)\b)"
+        r"(?!(?<=build )20\d{2}(?:0[1-9]|1[0-2])[0-3]\d[0-2]\d)[2-9]\d{2}[2-9]\d{6})(?!\w)"
+        # A date on an added diff line also has a leading plus.
+        r"|(?<!\w)(?!^\+20\d{2}-?(?:0[1-9]|1[0-2])-?[0-3]\d\b)"
+        r"\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
         r"|\b(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
         + _LABEL_VALUE + r"\d(?:[-. ]?\d){6,14}\b",
-        re.I,
+        re.I | re.M,
     ),
     "birth_date": re.compile(
         r"\b(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b" + _LABEL_VALUE
-        + r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{8}|[a-z]{3,9} +\d{1,2},? +\d{4})\b",
+        + r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{8}|[a-z]{3,9} +\d{1,2},? +\d{4})(?:\b|T\d{2}:)",
         re.I,
     ),
     "personal_name": re.compile(
-        r"(?:(?<![\w-])(?:name|contact)\b" + _FIELD_VALUE + r"|\bmy name is +)"
+        # A lowercase YAML 'name' key commonly describes a job or step.
+        r"""(?:(?<![\w-])(?:(?-i:Name)|["']name["']|contact|name(?==))""" + _FIELD_VALUE
+        + r"|\bmy name is +)"
         + r"(?-i:[A-Z][^\W\d_]{1,40} +[A-Z][^\W\d_]{1,40})\b"
         r"|\b(?:(?:first|last|full|given|family|patient|customer|member|attendee)[ _-]?name|patient)\b"
-        + _FIELD_VALUE + r"(?!(?:null|none|redacted|removed|anonymous|unknown)\b)[^\W\d_]",
+        + _FIELD_VALUE + r"(?!(?:null|none|redacted|removed|anonymous|unknown|str|string|optional)\b)[^\W\d_]",
         re.I,
     ),
     "personal_id": re.compile(
@@ -322,13 +330,22 @@ PII_PATTERNS = {
         re.I,
     ),
     "street_address": re.compile(
-        r"\b\d{1,6} +(?:[\w.'-]{1,40} +){1,5}"
-        r"(?<!the )(?:street|st|avenue|ave|boulevard|blvd|drive|dr|road|rd|lane|ln|court|ct|way|place|pl)\b",
+        r"\b\d{1,6} +(?:"
+        r"(?:[\w.'-]{1,40} +){1,5}(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
+        # Require a proper name before suffixes that double as ordinary words.
+        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){1,5}(?:drive|road|court|way|place))\b",
         re.I,
     ),
-    "home_directory": re.compile(r"(?<![\w.])(?:/(?:Users|home)/|[A-Z]:\\Users\\)[\w.-]+[/\\]"),
+    "home_directory": re.compile(
+        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+))[\w.-]+"
+    ),
 }
-_CARD_CANDIDATE = re.compile(r"(?<!\w)\d(?:[ -]?\d){12,18}(?!\w)")
+# Check every plausible length and overlapping start. A greedy run can swallow
+# an adjacent numeric column, expiration date or security code.
+_CARD_CANDIDATES = tuple(
+    re.compile(rf"(?<!\w)(?=(\d(?:[ -]?\d){{{length - 1}}})(?!\w))")
+    for length in range(13, 20)
+)
 _CARD_LABEL = re.compile(
     r"""\b(?:(?:(?:credit|debit|payment)[ _-]?)?(?:card|cc)(?:[ _-]?(?:number|no|num))?|pan)"""
     r"""["']?[\s:=#-]*["']?\Z""",
@@ -349,10 +366,11 @@ def detect_pii(text: str) -> str | None:
 
 def _scan_pii(text: str) -> str | None:
     for category, pattern in PII_PATTERNS.items():
-        if pattern.search(text):
+        target = _GIT_REMOTE_USER.sub(" ", text) if category == "email" else text
+        if pattern.search(target):
             return category
-    for match in _CARD_CANDIDATE.finditer(text):
-        candidate = match.group()
+    for match in (m for pattern in _CARD_CANDIDATES for m in pattern.finditer(text)):
+        candidate = match.group(1)
         # Unix times from 1 to 2 billion seconds (2001–2033) often pass Luhn
         # in ms, µs or ns. Keep checking grouped digits and explicit card fields.
         if (
