@@ -333,13 +333,17 @@ PII_PATTERNS = {
         re.I,
     ),
     "street_address": re.compile(
-        # Exclude common prose constructions without assuming title case.
-        r"\b\d{1,6} +(?:(?!(?:in|the|same|are|can)\b)[\w.'-]{1,40} +){1,5}"
-        r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl|drive|road|court|way|place)\b",
+        r"\b\d{1,6} +(?:"
+        r"(?:[\w.'-]{1,40} +){1,5}(?<!(?-i:the ))"
+        r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
+        # Common verbs and nouns as suffixes need a short name or stronger
+        # evidence (capitalized or numbered components before the final word).
+        r"|(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}[\w.'-]{1,40} +"
+        r"(?:drive|road|court|way|place))\b",
         re.I,
     ),
     "home_directory": re.compile(
-        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+|/(?:mnt/)?[a-z]/users/))[\w.-]+"
+        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+|/(?:(?:mnt|cygdrive)/)?[a-z]/users/))[\w.-]+"
     ),
 }
 # Check every plausible length and overlapping start. A greedy run can swallow

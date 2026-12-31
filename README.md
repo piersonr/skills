@@ -113,7 +113,8 @@ Unix timestamps for payment cards, the card check skips ungrouped 13-, 16-
 and 19-digit numbers starting with 1 unless it recognizes a card label.
 For separated numbers without labels it checks common card groupings.
 A lowercase YAML `name:` field can describe a job or a person. Check those
-fields manually.
+fields manually. The check can flag two-word job titles in `name =` assignments
+and miss multiword lowercase addresses. Generalize ambiguous values before sharing.
 
 Review the text yourself before sharing. Patterns can flag harmless values
 and miss names in prose, unusual formats and identifying combinations.

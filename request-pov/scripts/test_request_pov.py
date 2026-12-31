@@ -971,9 +971,10 @@ class RequestPovTests(PovFixture):
     def test_lowercase_and_structured_personal_fields(self) -> None:
         for field in ('name = "Alex Example"', 'NAME: Alex Example'):
             self.assertEqual("personal_name", request_pov.detect_pii(field))
-        for address in ("123 main road", "42 maple drive", "12 Old mill road"):
+        for address in ("123 main road", "42 maple drive", "12 Old mill road",
+                        "12 The Avenue", "5 The Street", "14 The Drive"):
             self.assertEqual("street_address", request_pov.detect_pii(address))
-        for path in ("/mnt/c/Users/example/file", "/c/Users/example"):
+        for path in ("/mnt/c/Users/example/file", "/c/Users/example", "/cygdrive/c/Users/example"):
             self.assertEqual("home_directory", request_pov.detect_pii(path))
         for grouped in ("3782 822463 10005", "4111-1111-1111-1111", "card=41 11111111111111"):
             self.assertEqual("payment_card", request_pov.detect_pii(grouped))
@@ -989,6 +990,7 @@ class RequestPovTests(PovFixture):
             "1 2 3 4 5 6 7 8 9 10 11 12 13", "12 1700000000004 15",
             "INT32_MIN = -2147483648", "4294967296", "ssh://git@github.com/org/repo.git",
             "3 people crossed the street", "2 cars in the lane",
+            "Phase 2 will take place", "Fix 2 bugs this way", "In 2025 we took a different road",
         )
         for sample in samples:
             with self.subTest(sample=sample):
