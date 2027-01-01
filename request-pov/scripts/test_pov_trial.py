@@ -62,6 +62,13 @@ class TrialTests(unittest.TestCase):
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(text)
 
+    def first_read_returns(self, stale: object) -> object:
+        """Act like a session that read the log before another session wrote to it."""
+        real_load, answers = pov_trial.load, [stale]
+        return mock.patch.object(
+            pov_trial, "load", side_effect=lambda: answers.pop() if answers else real_load()
+        )
+
     def question(self, entry_id: str) -> dict[str, object]:
         return pov_trial.load()[0][entry_id]
 
@@ -170,7 +177,7 @@ class TrialTests(unittest.TestCase):
             self.assertIn(f"already settled {kept};", stderr)
         status, stdout, stderr = self.run_trial(*joins, "--reviewer", GEMINI, "1", "-")
         self.assertEqual(0, status, stderr)
-        self.assertIn("ask them again", stdout)
+        self.assertIn(f"settled better, changed, {GEMINI} unique without the new", stdout)
         question = self.question(entry_id)
         self.assertEqual(
             ("ux", [GROK], [GROK], [1, 4]),
@@ -183,8 +190,35 @@ class TrialTests(unittest.TestCase):
             self.run_trial("summary")[1],
         )
 
+    def test_a_ruling_made_while_a_reviewer_joins_is_not_lost_silently(self) -> None:
+        entry_id = self.add_id()
+        before = pov_trial.load()
+        self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)
+        with self.first_read_returns(before):
+            stdout = self.run_trial("revise", entry_id, "--reviewer", GROK, "3", "0", "--better",
+                                    GROK, "--changed", "none")[1]
+        self.assertIn("The user settled better without the new reviewer; ask them again", stdout)
+
+    def test_a_revision_that_missed_a_new_reviewer_changes_nothing(self) -> None:
+        for late in (
+            ("--by-user", "--better", ASTRA), ("--better", ASTRA), ("--reviewer", GEMINI, "9", "-"),
+            ("--reviewer", OPUS, "1", "0", "--better", OPUS, "--changed", OPUS),
+        ):
+            with self.subTest(late=late):
+                entry_id = self.add_id()
+                before = pov_trial.load()
+                self.run_trial("revise", entry_id, "--reviewer", GROK, "3", "0", "--better", GROK,
+                               "--changed", "none")
+                joined = self.question(entry_id)
+                with self.first_read_returns(before):
+                    status, stdout, stderr = self.run_trial("revise", entry_id, *late)
+                self.assertEqual((2, ""), (status, stdout))
+                self.assertIn("another session added a reviewer", stderr)
+                self.assertEqual(joined, self.question(entry_id))
+
     def test_the_user_can_rule_before_the_agent_judges_a_new_reviewer(self) -> None:
         entry_id = self.add_id()
+        self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)
         status, stdout, stderr = self.run_trial(
             "revise", entry_id, "--by-user", "--reviewer", GROK, "3", "0", "--better", GROK,
             "--changed", "none",
@@ -414,18 +448,24 @@ class TrialTests(unittest.TestCase):
     def test_damaged_lines_are_counted_and_skipped(self) -> None:
         self.add_id()
         good = self.lines()[0]
+        pair, trio = sorted([GEMINI, ASTRA]), sorted([GEMINI, ASTRA, OPUS])
+        revision = {"id": good["id"], "by": "agent", "ts": good["ts"], "lineup": pair}
         bad = [
             "{not json",
             "[]",
             "[" * 100_000,
             json.dumps(good),
             json.dumps({"id": "x"}),
-            json.dumps({"id": "0" * 8, "by": "agent", "ts": good["ts"], "better": [GEMINI]}),
+            json.dumps({**revision, "id": "0" * 8, "better": [GEMINI]}),
             *(
-                json.dumps({"id": good["id"], "by": "agent", "ts": good["ts"], **change})
+                json.dumps({**revision, **change})
                 for change in (
                     {}, {"better": [OPUS]}, {"scores": {OPUS: [1, None]}}, {"scores": []},
-                    {"scores": {OPUS: [1, 0]}}, {"scores": {OPUS: [1, 0]}, "better": [OPUS]},
+                    {"scores": {OPUS: [1, 0]}, "lineup": trio},
+                    {"scores": {OPUS: [1, 0]}, "better": [OPUS], "lineup": trio},
+                    {"scores": {OPUS: [1, 0]}, "changed": [OPUS], "lineup": trio},
+                    {"scores": {OPUS: [1, 0]}, "better": [OPUS], "changed": []},
+                    {"better": [GEMINI], "lineup": trio}, {"better": [GEMINI], "lineup": None},
                     {"better": [GEMINI], "ts": "the client asked"}, {"better": [GEMINI], "ts": 1},
                     {"better": [GEMINI], "ts": f"{good['ts']} the client asked"},
                     {"better": [GEMINI], "note": "the client asked about refunds"},
@@ -449,6 +489,8 @@ class TrialTests(unittest.TestCase):
                 )
             ),
             json.dumps({**{k: v for k, v in good.items() if k != "changed"}, "id": "2" * 8}),
+            json.dumps({**good, "id": "4" * 8, "lineup": pair}),
+            json.dumps({**{k: v for k, v in revision.items() if k != "lineup"}, "better": []}),
         ]
         self.append_raw("\n" + "\n".join(bad))
         status, stdout, _stderr = self.run_trial("summary")

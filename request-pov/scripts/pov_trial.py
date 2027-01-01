@@ -8,7 +8,8 @@ Every value is a model slug, a number, or one of a few fixed words. Nothing asks
 question or the replies, and there is no free-text field on purpose.
 
 The log is append-only. `add` writes a question's first verdict and `revise` writes only
-what changed, so revisions made at the same moment in two sessions both survive.
+what changed, so revisions made at the same moment in two sessions both survive. Each
+revision names the reviewers it covers, and is ignored if another one joined meanwhile.
 """
 
 from __future__ import annotations
@@ -124,7 +125,7 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
     if first == (question is not None):
         return False  # A repeated first verdict, or a revision of nothing.
     changes = {name: line[name] for name in VERDICT_FIELDS if name in line}
-    extra = {"caller"} if first else set()
+    extra = {"caller"} if first else {"lineup"}
     if not changes or set(line) != {"id", "ts", "by", *changes, *extra}:
         return False
     if first and (set(changes) != set(VERDICT_FIELDS) or line["caller"] not in CALLERS):
@@ -140,13 +141,16 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
         or not are_models(changes.get("better", []), known)
         or not are_models(changes.get("changed", []), known)
         or (known != {*asked} and not {"better", "changed"} <= set(changes))
+        or (not first and line["lineup"] != sorted(known))
     ):
         return False
     if first:
         questions[key] = {**line, "settled": set(), "agent_better": line["better"]}
         return True
     if known != {*asked}:
-        question["settled"] = still_settled(question, known)
+        kept = still_settled(question, known)
+        question["reopened"] = question["settled"] - kept
+        question["settled"] = kept
         question["agent_better"] = None  # Nobody has judged this line-up yet.
     for part, value in parts_of(changes).items():
         if line["by"] == "user":
@@ -292,13 +296,23 @@ def command_revise(args: argparse.Namespace) -> None:
         raise TrialError(
             f"the user already settled {', '.join(settled)}; only --by-user can change that"
         )
+    lineup = sorted({*current["scores"], *found.get("scores", {})})
     author = "user" if args.by_user else "agent"
-    revised = save({"id": args.id, "ts": now(), "by": author, **found}, create=False)[args.id]
+    line = {"id": args.id, "ts": now(), "by": author, "lineup": lineup, **found}
+    revised = save(line, create=False)[args.id]
+    if sorted(revised["scores"]) != lineup:
+        raise TrialError(
+            "another session added a reviewer at the same moment, so this may not have been "
+            f"saved; the reviewers are now {', '.join(sorted(revised['scores']))}"
+        )
     print(f"Revised {args.id}. Most useful: {' and '.join(revised['better']) or NONE}.")
     for model, (unique, false) in sorted(revised["scores"].items()):
         print(f"  {model}: points only it raised {unique}, false claims {false}")
-    if "better" in current["settled"] - revised["settled"]:
-        print("The user's choice was made without the new reviewer, so ask them again.")
+    if lineup != sorted(current["scores"]):
+        # Read from the log, so that a ruling made since the first read is not missed.
+        again = sorted(revised["reopened"] - revised["settled"])
+        if again:
+            print(f"The user settled {', '.join(again)} without the new reviewer; ask them again.")
 
 
 def tally(records: list[dict[str, Any]], model: str) -> str:
