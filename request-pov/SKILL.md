@@ -41,12 +41,12 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    Use one reviewer by default. Use two only when the user asks for two outside opinions, names two reviewers, or asks to add another family. "A second opinion" means one reviewer.
    - Models and vendors the user names or rules out decide both reviewers. The same-lineage rule above still applies; say so when the two share a lineage. If no supported model fits, say so before sending and do not substitute.
-   - Only when the user leaves the second open, pick one whose lineage is neither yours nor the first reviewer's: the first that qualifies of `--lineage xai`, `--model-class opus`, `--model-class astra`.
+   - Only when the user leaves the second open, pick one whose lineage is neither yours nor the first reviewer's: the first that qualifies of `--lineage xai`, `--model-class opus`, `--model-class astra`. If the user's limits leave one outside lineage, use two different models from it and say they share a lineage.
    - Send both the identical packet, as two separate calls in parallel. If a reviewer is added once the first call has been attempted, whatever its outcome, send the original packet to the added reviewer only. Only the retry rules below may repeat a call. If one still fails, report the other and say which failed.
    - When a decision is hard to reverse and only one reviewer was used, mention in the report that a second is available. Do not send to it unasked: it is another paid call and another company receiving the packet.
 2. Commit to your own position, then build the question:
    - **Your position first.** Before drafting the packet, tell the user in two or three lines your answer, your confidence, and what would change your mind. If you have no view yet, say that. Do not rewrite it after reading the reply; report what changed.
-   - **Open decision:** give the facts, constraints, options, and unknowns. Ask which option it would choose, why, what would change its answer, and what is missing. Leave out which option you prefer.
+   - **Open decision:** give the facts, constraints, options, and unknowns. Ask which option it would choose, why, what would change its answer, and what is missing. Leave out which option you prefer, in excerpts and context files as well as in the question.
    - **Critique of an existing plan:** ask for the strongest objections and for alternatives the plan missed.
    - Make the packet self-contained. Do not imply that the external model can inspect the workspace.
 3. Select context deliberately:
