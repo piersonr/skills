@@ -82,13 +82,15 @@ cross-lineage request cannot quietly become a self-review.
 
 Your agent states its own position before it asks, so you can see whether the
 outside reply changed it. For an open decision, it leaves its preference out of
-the question. Ask for a second family to send the same question to two vendors:
+the question. To send the same question to two vendors, ask for two outside
+opinions:
 
 ```text
 Use request-pov to get two outside opinions on these three options.
 ```
 
-The second reviewer defaults to Grok. Each reviewer is a separate paid request.
+The second reviewer defaults to Grok, or to Opus or Astra if Grok is the first.
+Each reviewer is a separate paid request.
 
 ## What leaves your machine
 
