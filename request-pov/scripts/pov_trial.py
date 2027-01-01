@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tally which of two outside reviewers was more useful, one line per question.
+"""Tally which outside reviewer was most useful, one line per question.
 
 The latency history says how long a model took and what it cost. It cannot say whether
 the reply was any good, so nothing in it can settle which reviewer to keep. This does.
 
-Every field is a model slug, a number, or one of a few fixed words. Nothing asks for the
+Every value is a model slug, a number, or one of a few fixed words. Nothing asks for the
 question or the replies, and there is no free-text field on purpose.
 
 The log is append-only. `add` writes a question's first verdict and `revise` writes only
@@ -22,19 +22,16 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from request_pov import DEFAULT_MODELS, MODEL_PREFIX_LINEAGES, history_path
 
 TRIAL_FILENAME = "trial.jsonl"
 REVIEW_AT = 50
 TYPES = ("engineering", "ux", "product", "tooling")
-BETTER = ("a", "b", "tie", "neither")
-CHANGED = ("a", "b", "both", "neither")
+VERDICT_FIELDS = ("type", "scores", "better", "changed")
 CALLERS = (*sorted(DEFAULT_MODELS), "unknown")
-COUNTS = ("unique_a", "unique_b", "false_a", "false_b")
-VERDICT_FIELDS = ("type", "better", *COUNTS, "changed")
-ADD_FIELDS = {"id", "ts", "by", "caller", "a", "b", *VERDICT_FIELDS}
+NONE = "none"
 SLUG = re.compile(r"(~?[a-z0-9-]+)/[a-z0-9][a-z0-9._:-]{0,60}")
 
 
@@ -66,11 +63,40 @@ def small_count(value: str) -> int:
     return int(value)
 
 
-def is_verdict(name: str, value: Any) -> bool:
-    if name in COUNTS:
-        return type(value) is int and 0 <= value <= 99
-    allowed = {"type": TYPES, "better": BETTER, "changed": CHANGED}.get(name, ())
-    return value in allowed
+def model_or_none(value: str) -> str:
+    return NONE if value.strip().lower() == NONE else model_slug(value)
+
+
+class Reviewer(argparse.Action):
+    """Read `--reviewer MODEL UNIQUE FALSE`, checking each of the three values."""
+
+    def __call__(self, parser: Any, namespace: Any, values: Any, option_string: Any = None) -> None:
+        try:
+            row = (model_slug(values[0]), small_count(values[1]), small_count(values[2]))
+        except argparse.ArgumentTypeError as exc:
+            raise argparse.ArgumentError(self, str(exc)) from None
+        setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), row])
+
+
+def is_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= 99
+
+
+def are_scores(value: Any) -> bool:
+    """Scores map each model to [points only it raised, claims found false]."""
+    return isinstance(value, dict) and all(
+        is_slug(model) and isinstance(pair, list) and len(pair) == 2 and all(map(is_count, pair))
+        for model, pair in value.items()
+    )
+
+
+def are_models(value: Any, known: Iterable[str]) -> bool:
+    """A list of distinct models that were asked. An empty list means none of them."""
+    return (
+        isinstance(value, list)
+        and all(isinstance(model, str) and model in known for model in value)
+        and len(set(value)) == len(value)
+    )
 
 
 def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
@@ -80,32 +106,44 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
     key = line.get("id")
     if not isinstance(key, str):
         return False
-    changes = {name: value for name, value in line.items() if name in VERDICT_FIELDS}
-    if not changes or not all(is_verdict(name, value) for name, value in changes.items()):
-        return False
-    if "a" in line or "b" in line:
-        usable = (
-            set(line) == ADD_FIELDS
-            and key not in questions
-            and line["caller"] in CALLERS
-            and is_slug(line["a"])
-            and is_slug(line["b"])
-            and line["a"] != line["b"]
-        )
-        if usable:
-            questions[key] = {**line, "ruled": set(), "agent_better": line["better"]}
-        return usable
+    first = "caller" in line
     question = questions.get(key)
-    if question is None or set(line) != {"id", "ts", "by", *changes}:
+    if first == (question is not None):
+        return False  # A repeated first verdict, or a revision of nothing.
+    changes = {name: line[name] for name in VERDICT_FIELDS if name in line}
+    extra = {"caller"} if first else set()
+    if not changes or set(line) != {"id", "ts", "by", *changes, *extra}:
         return False
-    for name, value in changes.items():
+    if first and (set(changes) != set(VERDICT_FIELDS) or line["caller"] not in CALLERS):
+        return False
+    scores = changes.get("scores", {})
+    known = scores if first else question["scores"]
+    if (
+        not are_scores(scores)
+        or (first and len(scores) < 2)
+        or not set(scores) <= set(known)
+        or changes.get("type", TYPES[0]) not in TYPES
+        or not are_models(changes.get("better", []), known)
+        or not are_models(changes.get("changed", []), known)
+    ):
+        return False
+    if first:
+        questions[key] = {**line, "settled": set(), "agent_better": line["better"]}
+        return True
+    # Each model's scores settle separately, so correcting one never undoes another.
+    parts = [(name, None, value) for name, value in changes.items() if name != "scores"]
+    parts += [("scores", model, pair) for model, pair in scores.items()]
+    for name, model, value in parts:
         if line["by"] == "user":
-            question["ruled"].add(name)
-        elif name in question["ruled"]:
+            question["settled"].add(model or name)
+        elif (model or name) in question["settled"]:
             continue  # The user settled this one, whichever line landed last.
         elif name == "better":
             question["agent_better"] = value
-        question[name] = value
+        if model:
+            question["scores"][model] = value
+        else:
+            question[name] = value
     return True
 
 
@@ -162,20 +200,35 @@ def progress_line(count: int) -> str:
     return f"Trial: {count} of {REVIEW_AT} questions logged."
 
 
+def verdict(args: argparse.Namespace, asked: Iterable[str] | None = None) -> dict[str, Any]:
+    """Collect the verdict options given, checked against the models that were asked."""
+    found: dict[str, Any] = {}
+    if args.type is not None:
+        found["type"] = args.type
+    if args.reviewer:
+        found["scores"] = {model: [unique, false] for model, unique, false in args.reviewer}
+        if len(found["scores"]) < len(args.reviewer):
+            raise TrialError("the same model is listed twice")
+    asked = set(found.get("scores", {}) if asked is None else asked)
+    for name in ("better", "changed"):
+        models = getattr(args, name)
+        if models is not None:
+            found[name] = [] if models == [NONE] else list(dict.fromkeys(models))
+    named = {*found.get("scores", {}), *found.get("better", []), *found.get("changed", [])}
+    unknown = named - asked
+    if unknown:
+        raise TrialError(f"not asked on this question: {', '.join(sorted(unknown))}")
+    return found
+
+
 def command_add(args: argparse.Namespace) -> None:
-    if args.a == args.b:
-        raise TrialError("--a and --b are the same model; there is nothing to compare")
-    record = {
-        "id": secrets.token_hex(4),
-        "ts": now(),
-        "by": "agent",
-        "caller": args.caller,
-        "a": args.a,
-        "b": args.b,
-        **{name: getattr(args, name) for name in VERDICT_FIELDS},
-    }
-    append(record, create=True)
-    print(f"Logged {record['id']}.")
+    found = verdict(args)
+    if len(found["scores"]) < 2:
+        raise TrialError("give --reviewer at least twice; one reviewer leaves nothing to compare")
+    entry_id = secrets.token_hex(4)
+    first = {"id": entry_id, "ts": now(), "by": "agent", "caller": args.caller}
+    append({**first, **found}, create=True)
+    print(f"Logged {entry_id}.")
     print(progress_line(len(load()[0])))
 
 
@@ -183,14 +236,11 @@ def command_revise(args: argparse.Namespace) -> None:
     current = load()[0].get(args.id)
     if current is None:
         raise TrialError(f"no logged question has the id {args.id}")
-    changes = {
-        name: getattr(args, name)
-        for name in VERDICT_FIELDS
-        if getattr(args, name) is not None
-    }
-    if not changes:
+    found = verdict(args, current["scores"])
+    if not found:
         raise TrialError("nothing to revise; pass at least one verdict option")
-    settled = sorted(current["ruled"] & set(changes))
+    touched = {*found, *found.get("scores", {})} - {"scores"}
+    settled = sorted(current["settled"] & touched)
     if settled and not args.by_user:
         raise TrialError(
             f"the user already settled {', '.join(settled)}; only --by-user can change that"
@@ -198,26 +248,23 @@ def command_revise(args: argparse.Namespace) -> None:
     author = "user" if args.by_user else "agent"
     # Another session may archive the log between the read above and this write.
     try:
-        append({"id": args.id, "ts": now(), "by": author, **changes}, create=False)
+        append({"id": args.id, "ts": now(), "by": author, **found}, create=False)
         revised = load()[0].get(args.id)
     except FileNotFoundError:
         revised = None
     if revised is None:
         raise TrialError("the log was archived at the same moment; this may not have been saved")
-    better = revised["better"]
-    print(f"Revised {args.id}. Better reviewer: {revised.get(better, better)}.")
+    print(f"Revised {args.id}. Most useful: {' and '.join(revised['better']) or NONE}.")
 
 
 def tally(records: list[dict[str, Any]], model: str) -> str:
-    better = extra = false = changed = 0
-    for record in records:
-        side = "a" if record["a"] == model else "b"
-        better += record["better"] == side
-        extra += record[f"unique_{side}"]
-        false += record[f"false_{side}"]
-        changed += record["changed"] in (side, "both")
+    alone = sum(record["better"] == [model] for record in records)
+    tied = sum(model in record["better"] for record in records) - alone
+    unique = sum(record["scores"][model][0] for record in records)
+    false = sum(record["scores"][model][1] for record in records)
+    changed = sum(model in record["changed"] for record in records)
     return (
-        f"    {model}: better {better}, points only it raised {extra}, "
+        f"    {model}: most useful {alone}, tied for it {tied}, points only it raised {unique}, "
         f"false claims {false}, changed the advice {changed}"
     )
 
@@ -227,29 +274,25 @@ def command_summary(_args: argparse.Namespace) -> None:
     print(progress_line(len(questions)))
     if skipped:
         print(f"Skipped {skipped} unreadable line(s).")
-    pairs: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    lineups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for record in questions.values():
-        first, second = sorted((record["a"], record["b"]))
-        pairs[first, second].append(record)
-    # Compare only within a pair. A model that faced a weaker partner would otherwise
-    # look better than one that faced a stronger partner.
-    for pair, records in sorted(pairs.items(), key=lambda item: -len(item[1])):
-        ruled = [record for record in records if "better" in record["ruled"]]
-        differed = sum(record["better"] != record["agent_better"] for record in ruled)
+        lineups[tuple(sorted(record["scores"]))].append(record)
+    # Compare only within a lineup. A model that faced weaker partners would otherwise
+    # look better than one that faced stronger partners.
+    for models, records in sorted(lineups.items(), key=lambda item: -len(item[1])):
+        ruled = [record for record in records if "better" in record["settled"]]
+        differed = sum(set(record["better"]) != set(record["agent_better"]) for record in ruled)
         print(
-            f"\n{pair[0]} vs {pair[1]}: {len(records)} question(s), "
+            f"\n{' vs '.join(models)}: {len(records)} question(s), "
             f"{len(ruled)} ruled by the user, {differed} of those against the agent"
         )
         groups = [("all", records)]
         groups += [(kind, [r for r in records if r["type"] == kind]) for kind in TYPES]
         for name, group in groups:
-            if not group:
-                continue
-            ties = sum(record["better"] == "tie" for record in group)
-            neither = sum(record["better"] == "neither" for record in group)
-            print(f"  {name} ({len(group)}): tie {ties}, neither {neither}")
-            for model in pair:
-                print(tally(group, model))
+            if group:
+                print(f"  {name} ({len(group)}): none useful {sum(not r['better'] for r in group)}")
+                for model in models:
+                    print(tally(group, model))
 
 
 def command_archive(_args: argparse.Namespace) -> None:
@@ -270,17 +313,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     def verdict_options(command: argparse.ArgumentParser, *, required: bool) -> None:
         command.add_argument("--type", choices=TYPES, required=required)
-        command.add_argument("--better", choices=BETTER, required=required)
-        command.add_argument("--changed", choices=CHANGED, required=required)
-        for name in COUNTS:
-            command.add_argument(
-                f"--{name.replace('_', '-')}", type=small_count, required=required
-            )
+        command.add_argument(
+            "--reviewer", nargs=3, action=Reviewer, required=required,
+            metavar=("MODEL", "UNIQUE", "FALSE"),
+            help="resolved model, valid points only it raised, and claims found false; repeat",
+        )
+        command.add_argument(
+            "--better", nargs="+", type=model_or_none, required=required, metavar="MODEL",
+            help=f"the most useful model, several if tied, or '{NONE}'",
+        )
+        command.add_argument(
+            "--changed", nargs="+", type=model_or_none, required=required, metavar="MODEL",
+            help=f"each model whose reply changed the recommendation, or '{NONE}'",
+        )
 
-    add = commands.add_parser("add", help="log one question that two reviewers answered")
+    add = commands.add_parser("add", help="log one question that several reviewers answered")
     add.add_argument("--caller", choices=CALLERS, required=True)
-    add.add_argument("--a", type=model_slug, required=True, help="resolved model of one reviewer")
-    add.add_argument("--b", type=model_slug, required=True, help="resolved model of the other")
     verdict_options(add, required=True)
     add.set_defaults(run=command_add)
 

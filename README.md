@@ -92,11 +92,12 @@ the question.
 
 ### Which reviewer is better?
 
-After a two-reviewer question, your agent says which reply was more useful and logs
-the verdict to `~/.config/request-pov/trial.jsonl`. The log holds model names, counts
-and fixed words, has no field for the question or the replies, and never leaves your
-machine. You can delete it at any time. Tell your agent when you disagree; your
-verdict replaces its own. At 50 questions it tells you a review is due:
+After a question with two or more reviewers, your agent says which reply was most
+useful and logs the verdict to `~/.config/request-pov/trial.jsonl`. The log holds
+model names, counts and fixed words, has no field for the question or the replies,
+and never leaves your machine. You can delete it at any time. Tell your agent when
+you disagree; your verdict replaces its own. At 50 questions it tells you a review
+is due:
 
 ```bash
 python3 request-pov/scripts/pov_trial.py summary

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the two-reviewer trial log. Nothing here touches the real user config."""
+"""Tests for the reviewer trial log. Nothing here touches the real user config."""
 
 import io
 import json
@@ -18,6 +18,7 @@ import pov_trial  # noqa: E402
 GEMINI = "google/gemini-4-carbon"
 ASTRA = "openai/gpt-6.3-astra"
 OPUS = "anthropic/claude-opus-5.6"
+GROK = "x-ai/grok-4.6"
 
 
 class TrialTests(unittest.TestCase):
@@ -39,17 +40,18 @@ class TrialTests(unittest.TestCase):
                 status = int(exc.code or 0)
         return status, stdout.getvalue(), stderr.getvalue()
 
-    def add(self, **overrides: str) -> tuple[int, str, str]:
-        options = {
-            "type": "engineering", "caller": "anthropic", "a": GEMINI, "b": ASTRA,
-            "better": "a", "unique-a": "2", "unique-b": "1", "false-a": "0",
-            "false-b": "1", "changed": "a",
-        }
-        options.update({key.replace("_", "-"): value for key, value in overrides.items()})
-        return self.run_trial("add", *[x for k, v in options.items() for x in (f"--{k}", v)])
+    def add(self, *reviewers: tuple[str, str, str], **options: str) -> tuple[int, str, str]:
+        """Log a question. By default Gemini beat Astra; `better="a b"` passes two models."""
+        reviewers = reviewers or ((GEMINI, "2", "0"), (ASTRA, "1", "1"))
+        given = {"type": "engineering", "caller": "anthropic", "better": GEMINI, "changed": GEMINI}
+        given.update(options)
+        argv = [x for row in reviewers for x in ("--reviewer", *row)]
+        for name, value in given.items():
+            argv += [f"--{name}", *value.split()]
+        return self.run_trial("add", *argv)
 
-    def add_id(self, **overrides: str) -> str:
-        status, stdout, stderr = self.add(**overrides)
+    def add_id(self, *reviewers: tuple[str, str, str], **options: str) -> str:
+        status, stdout, stderr = self.add(*reviewers, **options)
         self.assertEqual(0, status, stderr)
         return stdout.split()[1].rstrip(".")
 
@@ -60,36 +62,75 @@ class TrialTests(unittest.TestCase):
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(text)
 
+    def question(self, entry_id: str) -> dict[str, object]:
+        return pov_trial.load()[0][entry_id]
+
     def test_add_logs_only_fixed_fields_in_an_owner_only_file(self) -> None:
         self.add_id()
         entry = self.lines()[0]
         self.assertEqual(
-            {"id", "ts", "by", "caller", "a", "b", "type", "better", "changed",
-             "unique_a", "unique_b", "false_a", "false_b"},
-            set(entry),
+            {"id", "ts", "by", "caller", "type", "scores", "better", "changed"}, set(entry)
         )
+        self.assertEqual({GEMINI: [2, 0], ASTRA: [1, 1]}, entry["scores"])
         self.assertEqual("agent", entry["by"])
         self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
 
     def test_free_text_is_rejected_everywhere(self) -> None:
-        for field in ("type", "caller", "a", "b", "better", "unique_a", "false_b", "changed"):
+        for field in ("type", "caller", "better", "changed"):
             with self.subTest(field=field):
-                status, _stdout, _stderr = self.add(**{field: "the client asked about refunds"})
+                self.assertEqual(2, self.add(**{field: "the client asked about refunds"})[0])
+        other = (ASTRA, "1", "1")
+        for row in (
+            ("the client asked", "0", "0"), ("some-client/asked-about-refunds", "0", "0"),
+            (GEMINI, "two", "0"), (GEMINI, "0", "-1"), (GEMINI, "100", "0"),
+        ):
+            with self.subTest(row=row):
+                status, _stdout, stderr = self.add(row, other, better=ASTRA, changed="none")
                 self.assertEqual(2, status)
-        status, _stdout, _stderr = self.add(a="some-client/asked-about-refunds")
-        self.assertEqual(2, status, "only a supported vendor's models are accepted")
-        self.assertEqual(2, self.add(unique_a="100")[0], "what add accepts must also load")
+                self.assertNotIn("Traceback", stderr)
         self.assertFalse(self.path.exists())
 
     def test_a_requested_alias_is_accepted_when_no_model_was_returned(self) -> None:
-        self.add_id(b="~anthropic/claude-opus-latest", caller="openai")
-        self.assertEqual("~anthropic/claude-opus-latest", self.lines()[0]["b"])
+        alias = "~anthropic/claude-opus-latest"
+        self.add_id((GEMINI, "0", "0"), (alias, "1", "0"), better=alias, caller="openai")
+        self.assertIn(alias, self.lines()[0]["scores"])
 
-    def test_same_model_twice_is_rejected(self) -> None:
-        status, _stdout, stderr = self.add(b=GEMINI)
-        self.assertEqual(2, status)
-        self.assertIn("nothing to compare", stderr)
+    def test_at_least_two_different_models_are_needed(self) -> None:
+        self.assertIn("at least twice", self.add((GEMINI, "1", "0"))[2])
+        self.assertIn("listed twice", self.add((GEMINI, "1", "0"), (GEMINI, "2", "0"))[2])
         self.assertFalse(self.path.exists())
+
+    def test_a_verdict_can_only_name_models_that_were_asked(self) -> None:
+        self.assertIn(f"not asked on this question: {OPUS}", self.add(better=OPUS)[2])
+        self.assertIn(f"not asked on this question: {OPUS}", self.add(changed=OPUS)[2])
+        self.assertEqual(2, self.add(better=f"none {GEMINI}")[0], "none excludes the rest")
+        self.assertFalse(self.path.exists())
+        entry_id = self.add_id()
+        for option in (["--better", OPUS], ["--changed", OPUS], ["--reviewer", OPUS, "1", "0"]):
+            with self.subTest(option=option):
+                self.assertEqual(2, self.run_trial("revise", entry_id, *option)[0])
+        self.assertEqual(1, len(self.lines()))
+
+    def test_three_reviewers_are_scored_together(self) -> None:
+        rows = ((GEMINI, "2", "0"), (ASTRA, "1", "1"), (GROK, "0", "3"))
+        self.add_id(*rows, better=f"{GEMINI} {ASTRA}", changed=ASTRA)
+        self.add_id(*rows, better=GROK, changed=f"{GROK} {GEMINI}")
+        self.add_id(*rows, better="none", changed="none")
+        self.add_id()
+        _status, stdout, _stderr = self.run_trial("summary")
+        three = stdout[stdout.index(f"{GEMINI} vs {ASTRA} vs {GROK}: 3"):].split("  engineering")[0]
+        self.assertIn("all (3): none useful 1", three)
+        for line in (
+            f"{GEMINI}: most useful 0, tied for it 1, points only it raised 6, false claims 0, "
+            "changed the advice 1",
+            f"{ASTRA}: most useful 0, tied for it 1, points only it raised 3, false claims 3, "
+            "changed the advice 1",
+            f"{GROK}: most useful 1, tied for it 0, points only it raised 0, false claims 9, "
+            "changed the advice 1",
+        ):
+            self.assertIn(line, three)
+        self.assertIn(f"{GEMINI} vs {ASTRA}: 1 question(s)", stdout, "pairs stay separate")
+        self.assertIn("Trial: 4 of 50", stdout, "every question counts once")
 
     def test_reminder_starts_at_the_target_and_stays(self) -> None:
         with mock.patch.object(pov_trial, "REVIEW_AT", 3):
@@ -101,41 +142,46 @@ class TrialTests(unittest.TestCase):
 
     def test_revision_replaces_the_verdict_without_adding_a_question(self) -> None:
         entry_id = self.add_id()
-        status, _stdout, stderr = self.run_trial("revise", entry_id, "--false-a", "3")
+        status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", GEMINI, "2", "3")
         self.assertEqual(0, status, stderr)
-        latest, _skipped = pov_trial.load()
-        self.assertEqual(1, len(latest))
-        self.assertEqual(3, latest[entry_id]["false_a"])
-        self.assertEqual("a", latest[entry_id]["better"])
+        self.assertEqual(1, len(pov_trial.load()[0]))
+        self.assertEqual({GEMINI: [2, 3], ASTRA: [1, 1]}, self.question(entry_id)["scores"])
+        self.assertEqual([GEMINI], self.question(entry_id)["better"])
         self.assertEqual(2, len(self.lines()), "the earlier verdict stays on record")
 
     def test_the_users_verdict_wins_over_later_agent_revisions(self) -> None:
         entry_id = self.add_id()
-        self.assertEqual(0, self.run_trial("revise", entry_id, "--by-user", "--better", "b")[0])
-        status, _stdout, stderr = self.run_trial("revise", entry_id, "--better", "a")
+        self.assertEqual(0, self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)[0])
+        status, _stdout, stderr = self.run_trial("revise", entry_id, "--better", GEMINI)
         self.assertEqual(2, status)
         self.assertIn("already settled better", stderr)
-        self.assertEqual("b", pov_trial.load()[0][entry_id]["better"])
-        self.assertEqual(0, self.run_trial("revise", entry_id, "--by-user", "--better", "tie")[0])
-        self.assertEqual("tie", pov_trial.load()[0][entry_id]["better"])
+        self.assertEqual([ASTRA], self.question(entry_id)["better"])
+        self.assertEqual(0, self.run_trial("revise", entry_id, "--by-user", "--better", "none")[0])
+        self.assertEqual([], self.question(entry_id)["better"])
 
-    def test_an_agent_can_still_correct_a_count_the_user_did_not_settle(self) -> None:
+    def test_an_agent_can_still_correct_a_score_the_user_did_not_settle(self) -> None:
         entry_id = self.add_id()
-        self.run_trial("revise", entry_id, "--by-user", "--better", "b")
-        status, _stdout, stderr = self.run_trial("revise", entry_id, "--false-a", "5")
+        self.run_trial(
+            "revise", entry_id, "--by-user", "--better", ASTRA, "--reviewer", ASTRA, "4", "0"
+        )
+        status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", GEMINI, "2", "5")
         self.assertEqual(0, status, stderr)
-        question = pov_trial.load()[0][entry_id]
-        self.assertEqual(("b", 5), (question["better"], question["false_a"]))
+        status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", ASTRA, "0", "9")
+        self.assertEqual(2, status)
+        self.assertIn(f"already settled {ASTRA}", stderr)
+        self.assertEqual({GEMINI: [2, 5], ASTRA: [4, 0]}, self.question(entry_id)["scores"])
 
     def test_summary_says_how_often_the_user_and_the_agent_differed(self) -> None:
         agreed, overruled, revised, counted = (self.add_id() for _ in range(4))
-        self.run_trial("revise", counted, "--by-user", "--false-a", "3")
-        self.run_trial("revise", agreed, "--by-user", "--better", "a")
-        self.run_trial("revise", overruled, "--by-user", "--better", "b")
-        self.run_trial("revise", revised, "--better", "tie")
-        self.run_trial("revise", revised, "--by-user", "--better", "tie")
+        tie = self.add_id(better=f"{GEMINI} {ASTRA}")
+        self.run_trial("revise", counted, "--by-user", "--reviewer", GEMINI, "2", "3")
+        self.run_trial("revise", agreed, "--by-user", "--better", GEMINI)
+        self.run_trial("revise", overruled, "--by-user", "--better", ASTRA)
+        self.run_trial("revise", revised, "--better", "none")
+        self.run_trial("revise", revised, "--by-user", "--better", "none")
+        self.run_trial("revise", tie, "--by-user", "--better", ASTRA, GEMINI)
         self.assertIn(
-            "4 question(s), 3 ruled by the user, 1 of those against the agent",
+            "5 question(s), 4 ruled by the user, 1 of those against the agent",
             self.run_trial("summary")[1],
         )
 
@@ -144,13 +190,12 @@ class TrialTests(unittest.TestCase):
         before = pov_trial.load()
         # Each session read the log before any of the others wrote to it.
         with mock.patch.object(pov_trial, "load", return_value=before):
-            self.run_trial("revise", entry_id, "--by-user", "--better", "b")
-            self.run_trial("revise", entry_id, "--better", "tie", "--false-a", "4")
-            self.run_trial("revise", entry_id, "--unique-b", "7")
-        question = pov_trial.load()[0][entry_id]
-        self.assertEqual(
-            ("b", 4, 7), (question["better"], question["false_a"], question["unique_b"])
-        )
+            self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)
+            self.run_trial("revise", entry_id, "--better", "none", "--reviewer", GEMINI, "2", "4")
+            self.run_trial("revise", entry_id, "--reviewer", ASTRA, "7", "1")
+        question = self.question(entry_id)
+        self.assertEqual([ASTRA], question["better"])
+        self.assertEqual({GEMINI: [2, 4], ASTRA: [7, 1]}, question["scores"])
 
     def test_a_revision_that_loses_to_an_archive_is_reported(self) -> None:
         real_load = pov_trial.load
@@ -170,7 +215,7 @@ class TrialTests(unittest.TestCase):
 
                 with mock.patch.object(pov_trial, "load", side_effect=load_then_archive):
                     status, stdout, stderr = self.run_trial(
-                        "revise", entry_id, "--by-user", "--better", "b"
+                        "revise", entry_id, "--by-user", "--better", ASTRA
                     )
                 self.assertEqual((2, ""), (status, stdout))
                 self.assertIn("archived at the same moment", stderr)
@@ -185,12 +230,12 @@ class TrialTests(unittest.TestCase):
 
         with mock.patch.object(pov_trial.os, "write", half_write):
             for status, stdout, stderr in (
-                self.add(), self.run_trial("revise", entry_id, "--by-user", "--better", "b"),
+                self.add(), self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA),
             ):
                 self.assertEqual((2, ""), (status, stdout))
                 self.assertIn("cut short", stderr)
         self.assertIn("Trial: 2 of 50", self.add()[1])
-        self.assertEqual("a", pov_trial.load()[0][entry_id]["better"])
+        self.assertEqual([GEMINI], self.question(entry_id)["better"])
 
     def test_an_existing_log_is_made_owner_only_again(self) -> None:
         self.add_id()
@@ -200,9 +245,11 @@ class TrialTests(unittest.TestCase):
 
     def test_revise_names_the_model_that_now_wins(self) -> None:
         entry_id = self.add_id()
-        for better, name in (("b", ASTRA), ("tie", "tie")):
-            stdout = self.run_trial("revise", entry_id, "--by-user", "--better", better)[1]
-            self.assertIn(f"Better reviewer: {name}.", stdout)
+        for better, name in (
+            ((ASTRA,), ASTRA), ((GEMINI, ASTRA), f"{GEMINI} and {ASTRA}"), (("none",), "none"),
+        ):
+            stdout = self.run_trial("revise", entry_id, "--by-user", "--better", *better)[1]
+            self.assertIn(f"Most useful: {name}.", stdout)
 
     def test_an_unknown_host_can_log(self) -> None:
         self.add_id(caller="unknown")
@@ -212,8 +259,8 @@ class TrialTests(unittest.TestCase):
         script = str(Path(pov_trial.__file__).resolve())
         command = [
             sys.executable, script, "add", "--type", "ux", "--caller", "anthropic",
-            "--a", GEMINI, "--b", ASTRA, "--better", "tie", "--changed", "neither",
-            "--unique-a", "0", "--unique-b", "0", "--false-a", "0", "--false-b", "0",
+            "--reviewer", GEMINI, "0", "0", "--reviewer", ASTRA, "0", "0",
+            "--better", "none", "--changed", "none",
         ]
         running = [
             subprocess.Popen(command, stdout=subprocess.DEVNULL, env=os.environ.copy())
@@ -231,36 +278,19 @@ class TrialTests(unittest.TestCase):
 
     def test_revise_needs_a_known_id_and_a_change(self) -> None:
         entry_id = self.add_id()
-        self.assertEqual(2, self.run_trial("revise", "deadbeef", "--better", "b")[0])
+        self.assertEqual(2, self.run_trial("revise", "deadbeef", "--better", ASTRA)[0])
         self.assertEqual(2, self.run_trial("revise", entry_id)[0])
         self.assertEqual(1, len(self.lines()))
 
-    def test_summary_credits_the_model_whichever_side_it_was_on(self) -> None:
+    def test_summary_splits_by_type_and_ignores_the_order_models_were_listed(self) -> None:
         self.add_id()
-        self.add_id(a=ASTRA, b=GEMINI, better="b", unique_a="0", unique_b="4",
-                    false_a="2", false_b="0", changed="both", type="ux")
+        self.add_id((ASTRA, "0", "2"), (GEMINI, "4", "0"), type="ux")
         _status, stdout, _stderr = self.run_trial("summary")
         overall = stdout.split("  engineering (1)")[0]
         self.assertIn(f"{GEMINI} vs {ASTRA}: 2 question(s)", overall)
-        self.assertIn(
-            f"{GEMINI}: better 2, points only it raised 6, false claims 0, changed the advice 2",
-            overall,
-        )
-        self.assertIn(
-            f"{ASTRA}: better 0, points only it raised 1, false claims 3, changed the advice 1",
-            overall,
-        )
+        self.assertIn(f"{GEMINI}: most useful 2, tied for it 0, points only it raised 6", overall)
         self.assertIn("  ux (1)", stdout)
         self.assertNotIn("  product", stdout)
-
-    def test_summary_keeps_different_pairs_apart(self) -> None:
-        self.add_id()
-        self.add_id(caller="openai", b=OPUS, better="tie")
-        self.add_id(caller="openai", b=OPUS, better="neither")
-        _status, stdout, _stderr = self.run_trial("summary")
-        self.assertIn(f"{GEMINI} vs {ASTRA}: 1 question(s)", stdout)
-        self.assertIn(f"{OPUS} vs {GEMINI}: 2 question(s), 0 ruled by the user", stdout)
-        self.assertIn("  all (2): tie 1, neither 1", stdout)
 
     def test_damaged_lines_are_counted_and_skipped(self) -> None:
         self.add_id()
@@ -271,18 +301,30 @@ class TrialTests(unittest.TestCase):
             "[" * 100_000,
             json.dumps(good),
             json.dumps({"id": "x"}),
-            json.dumps({"id": "x", "by": "agent", "ts": "", "better": "a"}),
-            json.dumps({"id": good["id"], "by": "agent", "ts": "", "better": "b", "note": "x"}),
+            json.dumps({"id": "x", "by": "agent", "ts": "", "better": [GEMINI]}),
+            *(
+                json.dumps({"id": good["id"], "by": "agent", "ts": "", **change})
+                for change in (
+                    {}, {"better": [OPUS]}, {"scores": {OPUS: [1, 0]}}, {"scores": []},
+                    {"better": [GEMINI], "note": "the client asked about refunds"},
+                )
+            ),
             *(
                 json.dumps({**good, "id": "y", **change})
                 for change in (
-                    {"unique_a": True}, {"unique_a": -1}, {"unique_a": 100},
-                    {"better": ["a"]}, {"by": "someone"}, {"caller": "someone"}, {"caller": ["openai"]}, {"caller": {}},
-                    {"b": "some-client/asked-about-refunds"},
-                    {"a": "some-client/asked-about-refunds"}, {"a": good["b"]},
+                    {"scores": {GEMINI: [True, 0], ASTRA: [0, 0]}},
+                    {"scores": {GEMINI: [-1, 0], ASTRA: [0, 0]}},
+                    {"scores": {GEMINI: [100, 0], ASTRA: [0, 0]}},
+                    {"scores": {GEMINI: [1], ASTRA: [0, 0]}},
+                    {"scores": {GEMINI: [1, 0]}},
+                    {"scores": {GEMINI: [1, 0], "some-client/asked-about-refunds": [0, 0]}},
+                    {"better": GEMINI}, {"better": [[GEMINI]]}, {"better": [GEMINI, GEMINI]},
+                    {"better": [OPUS]}, {"changed": {}}, {"type": ["ux"]}, {"by": "someone"},
+                    {"caller": "someone"}, {"caller": ["openai"]}, {"caller": {}},
                     {"note": "the client asked about refunds"},
                 )
             ),
+            json.dumps({**{k: v for k, v in good.items() if k != "changed"}, "id": "z"}),
         ]
         self.append_raw("\n" + "\n".join(bad))
         status, stdout, _stderr = self.run_trial("summary")
