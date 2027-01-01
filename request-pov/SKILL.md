@@ -1,8 +1,8 @@
 ---
 name: request-pov
 description: >-
-  Request an independent second opinion from a model in another AI lineage through
-  OpenRouter. Requires an explicit skill invocation or external signal — the user
+  Request independent second opinions from models in other AI lineages through
+  OpenRouter: two reviewers by default, or one on request. Requires an explicit skill invocation or external signal — the user
   names another model, lineage, vendor, or asks for a second/outside/independent
   opinion. DO NOT USE for a
   bare "POV", "your POV", "your take", "opinion", "thoughts", or "weigh in": an
@@ -33,20 +33,24 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    Pass `--caller-lineage <your own lineage>` on every call. The helper refuses a target in the same lineage, which is the one thing that would silently turn a cross-lineage review into a self-review. Use `--allow-same-lineage` only when a same-family second opinion is what the user actually asked for, and never describe that result as cross-lineage.
 
-   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use that lineage's default: `--lineage anthropic` (latest Opus), `--lineage openai` (Astra 6.3), `--lineage google` (Gemini 4 Carbon), or `--lineage xai` (Grok).
+   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class gemini`, `--model-class astra`, or `--model-class opus`, or `--lineage xai` for Grok.
 
-   **Otherwise ask two reviewers.** Take the first two that qualify from `--lineage google`, `--lineage openai`, `--lineage anthropic`. Skip your own lineage, any lineage already chosen, and anything the user ruled out. If the user named only one of two, fill the other place the same way.
+   **Otherwise ask two reviewers.** "A second opinion" names no number, so it means two. Take the first two of `gemini`, `astra`, `opus` whose lineage is not yours, not already chosen, and not ruled out. If the user names one reviewer and wants another, fill the other place the same way.
    - Claude / Anthropic-hosted agent: Gemini and Astra.
    - Codex / OpenAI-hosted agent: Gemini and Opus.
    - Unknown host lineage: ask the user which reviewers they want.
 
-   **Ask one reviewer** when the user names a single model or vendor, asks for one reviewer, or only one qualifies. If they ask for one without naming it, use Astra from Claude and Opus from Codex.
+   **Ask one reviewer** when the user names a single model or vendor and no other, asks for one, or only one qualifies. If they ask for one without naming it, use Astra from Claude or Opus from Codex; otherwise, or if that is ruled out, the first that qualifies from the list above.
 
-   Send both the identical packet, as two separate calls in parallel, and wait for both. If a reviewer is added once the first call has been attempted, whatever its outcome, send the original packet to the added reviewer only. Only the retry rules below may repeat a call. If one still fails, report the other and say which failed.
+   **Two from one vendor**, when the user asks for that: its default and another class from it. Say they share a lineage.
+
+   If fewer qualify than the user asked for, say so before sending and offer Grok. Never add a company to make up the number.
+
+   Send both the identical packet, as two separate calls in parallel, and wait for both. Start each in the harness's background mode; foreground commands sent together can still run one after the other. If a reviewer is added once the first call has been attempted, whatever its outcome, send the original packet to the added reviewer only. Only the retry rules below may repeat a call. If one still fails, report the other and say which failed.
 
    The Request POV connector offers neither Gemini nor Astra and defaults to Sol, so use this local helper whenever it is available.
 2. Commit to your own position, then build the question:
-   - **Your position first.** Before drafting the packet, tell the user in two or three lines your answer, your confidence, and what would change your mind. If you have no view yet, say that. Do not rewrite it after reading the reply; report what changed.
+   - **Your position first.** Before drafting the packet, tell the user in two or three lines your answer, your confidence, and what would change your mind. Name the reviewers you are about to ask, so they know which companies will receive the question. If you have no view yet, say that. Do not rewrite it after reading the reply; report what changed.
    - **Open decision:** give the facts, constraints, options, and unknowns. Ask which option it would choose, why, what would change its answer, and what is missing. Leave out which option you prefer, in excerpts and context files as well as in the question.
    - **Critique of an existing plan:** ask for the strongest objections and for alternatives the plan missed.
    - Make the packet self-contained. Do not imply that the external model can inspect the workspace.
@@ -64,7 +68,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    ```bash
    python3 <skill-dir>/scripts/request_pov.py \
-     --lineage google \
+     --model-class gemini \
      --caller-lineage anthropic \
      --prompt "Which of these options would you choose, why, and what is missing? ..."
    ```
@@ -72,6 +76,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    ```bash
    python3 <skill-dir>/scripts/request_pov.py \
      --lineage anthropic \
+     --caller-lineage openai \
      --prompt "Challenge this implementation plan: ..."
    ```
 
@@ -88,6 +93,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    ```bash
    python3 <skill-dir>/scripts/request_pov.py \
      --lineage openai \
+     --caller-lineage anthropic \
      --prompt-file /absolute/path/to/question.txt \
      --context-file /absolute/path/to/relevant-diff.patch
    ```
@@ -144,19 +150,19 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
      --better a --unique-a 2 --unique-b 0 --false-a 0 --false-b 1 --changed a
    ```
 
-   - `--type` is `engineering`, `ux` (including wording), `product` (including data and advertising), or `tooling` (rules and tools for agents). `--a` and `--b` are the resolved models.
-   - `--unique-*` counts valid points only that reviewer raised. `--false-*` counts claims your check found false. `--changed` says whose reply changed your recommendation: `a`, `b`, `both`, or `neither`.
-   - Decide `--better` after checking the claims, not by which reply you read first or which agrees with you. Use `tie` or `neither` when that is the truth.
-   - If the user disagrees with the verdict, run `pov_trial.py revise <id> --by-user --better b`. If a claim later proves false, revise the count.
-   - Never let a logging failure delay the report.
-7. Report, covering each reviewer:
+   - `--type` is `engineering`, `ux` (including wording), `product` (including data and advertising), or `tooling` (rules and tools for agents). `--a` and `--b` are the resolved models, or the requested one if none was returned.
+   - `--better` is the reply that did most to improve your final answer, judged after you check its claims. It is not the one with more points, the one you read first, or the one that agrees with you. Use `tie` or `neither` when that is the truth.
+   - `--unique-*` counts valid points that matter to the decision and that only that reviewer raised. `--false-*` counts claims your check found false, except those caused by a fact your packet left out. `--changed` says whose reply changed the choice itself, not just added to it: `a`, `b`, `both`, or `neither`.
+   - If the user gives a verdict, whether or not it matches yours, run `python3 <skill-dir>/scripts/pov_trial.py revise <id> --by-user --better b`. If a claim later proves false, revise the count without `--by-user`.
+   - The log is beside the helper's history file, outside the workspace. Where a sandbox blocks that, request write access for the exact `python3 <skill-dir>/scripts/pov_trial.py` prefix. If logging still fails, say so in the report and move on.
+7. Report. Lead with your final recommendation, then cover each reviewer briefly:
    - the external lineage and resolved model;
    - its strongest useful point;
    - whether it changed the position you recorded in step 2, and why;
    - each disagreement that matters: what would have to be true for each side, and what evidence you checked;
    - your final recommendation, and the condition that would reverse it.
 
-   After a two-reviewer question, add one line: **Better reviewer for this question:** the model, or a tie or neither, and why. When the log says a trial review is due, tell the user.
+   When both reviewers replied, add one line: **Better reviewer for this question:** the model, or a tie or neither, why, and the log id, so the user can overrule it. When the log says a trial review is due, tell the user.
 
    Never report agreement as a vote count or as proof. Different vendors can share training data and blind spots.
 
@@ -185,7 +191,8 @@ The helper:
   paths, the file is owner-only, and a write failure can never fail the request. Pass
   `--no-history` to opt out;
 - accepts overrides through `POV_ANTHROPIC_MODEL`, `POV_OPENAI_MODEL`,
-  `POV_GOOGLE_MODEL`, `POV_XAI_MODEL`, or `--model`;
+  `POV_GOOGLE_MODEL`, `POV_XAI_MODEL`, or `--model`. The variables apply to `--lineage`,
+  not `--model-class`, so a project's `.env` cannot redirect the step 1 defaults;
 - rejects overrides that explicitly name the other supported lineage; custom provider
   aliases remain compatible but cannot be lineage-verified locally;
 - resolves a plain `Grok` request with `--lineage xai`; never guesses `grok-latest` or
@@ -276,11 +283,12 @@ The trial log answers what the latency history cannot: which reviewer is worth k
 It is `trial.jsonl` beside the history file, owner-only, and holds model names, counts
 and fixed words. It has no field for the question or the replies.
 
-`pov_trial.py summary` compares each pair of models, overall and by type of question. At
+`python3 <skill-dir>/scripts/pov_trial.py summary` compares each pair of models, overall and by type of question, and says how often the user's verdict differed from the agent's. At
 50 questions every new entry says a review is due. Show the user the summary and let them
 choose: keep one model, choose by question type, keep two, or replace the weaker one.
 Small differences at this size are noise; if it is close, prefer the cheaper or faster
-model. `pov_trial.py archive` then starts a new count. Do not change the defaults or
+model. The `archive` command then starts a new count; entries in an archived log can no
+longer be revised. Do not change the defaults or
 archive the log without the user's decision.
 
 ## Boundaries

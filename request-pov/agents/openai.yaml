@@ -1,4 +1,4 @@
 interface:
   display_name: "Request POV"
-  short_description: "Consult a model from another AI lineage"
-  default_prompt: "Use $request-pov to ask another AI lineage for an independent perspective."
+  short_description: "Consult models from other AI lineages"
+  default_prompt: "Use $request-pov to get independent perspectives from other AI lineages."

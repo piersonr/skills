@@ -857,6 +857,9 @@ class RequestPovTests(PovFixture):
              "diagnostic_code", "model_lineage_mismatch"),
             (["--lineage", "xai", "--model", "~google/gemini-neon-latest"], {},
              "diagnostic_code", "model_lineage_mismatch"),
+            (["--model-class", "gemini"], override, "requested_model", "google/gemini-4-carbon"),
+            (["--model-class", "gemini", "--caller-lineage", "google"], {},
+             "diagnostic_code", "same_lineage_refused"),
         ):
             with self.subTest(extra=extra), mock.patch.dict(os.environ, environ, clear=False):
                 _status, stdout, _ = self.invoke([*base, *extra])

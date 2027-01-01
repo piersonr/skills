@@ -4,8 +4,11 @@
 The latency history says how long a model took and what it cost. It cannot say whether
 the reply was any good, so nothing in it can settle which reviewer to keep. This does.
 
-Every field is a model slug, a number, or one of a few fixed words. There is no
-free-text field on purpose: the question and the replies cannot end up in the log.
+Every field is a model slug, a number, or one of a few fixed words. Nothing asks for the
+question or the replies, and there is no free-text field on purpose.
+
+The log is append-only. `add` writes a question's first verdict and `revise` writes only
+what changed, so revisions made at the same moment in two sessions both survive.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from request_pov import DEFAULT_MODELS, history_path
+from request_pov import DEFAULT_MODELS, MODEL_PREFIX_LINEAGES, history_path
 
 TRIAL_FILENAME = "trial.jsonl"
 REVIEW_AT = 50
@@ -30,7 +33,8 @@ BETTER = ("a", "b", "tie", "neither")
 CHANGED = ("a", "b", "both", "neither")
 COUNTS = ("unique_a", "unique_b", "false_a", "false_b")
 VERDICT_FIELDS = ("type", "better", *COUNTS, "changed")
-SLUG = re.compile(r"[a-z0-9-]+/[a-z0-9][a-z0-9._:-]{0,80}")
+ADD_FIELDS = {"id", "ts", "by", "caller", "a", "b", *VERDICT_FIELDS}
+SLUG = re.compile(r"(~?[a-z0-9-]+)/[a-z0-9][a-z0-9._:-]{0,60}")
 
 
 class TrialError(Exception):
@@ -41,9 +45,14 @@ def trial_path() -> Path:
     return history_path().with_name(TRIAL_FILENAME)
 
 
+def is_slug(value: Any) -> bool:
+    match = SLUG.fullmatch(value) if isinstance(value, str) else None
+    return match is not None and match[1] in MODEL_PREFIX_LINEAGES
+
+
 def model_slug(value: str) -> str:
     slug = value.strip().lower()
-    if not SLUG.fullmatch(slug):
+    if not is_slug(slug):
         raise argparse.ArgumentTypeError(
             "use the resolved model, such as google/gemini-4-carbon"
         )
@@ -56,50 +65,75 @@ def small_count(value: str) -> int:
     return int(value)
 
 
-def is_valid(record: Any) -> bool:
-    """Accept only what `add` could have written, so a bad line cannot skew a tally."""
-    if not isinstance(record, dict):
+def is_verdict(name: str, value: Any) -> bool:
+    if name in COUNTS:
+        return type(value) is int and 0 <= value <= 99
+    allowed = {"type": TYPES, "better": BETTER, "changed": CHANGED}.get(name, ())
+    return value in allowed
+
+
+def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
+    """Fold one log line into the questions. Return False when it is not usable."""
+    if not isinstance(line, dict) or line.get("by") not in ("agent", "user"):
         return False
-    return (
-        isinstance(record.get("id"), str)
-        and record.get("by") in ("agent", "user")
-        and record.get("type") in TYPES
-        and record.get("better") in BETTER
-        and record.get("changed") in CHANGED
-        and all(type(record.get(name)) is int and record[name] >= 0 for name in COUNTS)
-        and all(
-            isinstance(record.get(side), str) and SLUG.fullmatch(record[side])
-            for side in ("a", "b")
+    key = line.get("id")
+    if not isinstance(key, str):
+        return False
+    changes = {name: value for name, value in line.items() if name in VERDICT_FIELDS}
+    if not changes or not all(is_verdict(name, value) for name, value in changes.items()):
+        return False
+    if "a" in line or "b" in line:
+        usable = (
+            set(line) == ADD_FIELDS
+            and key not in questions
+            and line["caller"] in DEFAULT_MODELS
+            and is_slug(line["a"])
+            and is_slug(line["b"])
+            and line["a"] != line["b"]
         )
-    )
+        if usable:
+            questions[key] = {**line, "ruled": set(), "agent_better": line["better"]}
+        return usable
+    question = questions.get(key)
+    if question is None:
+        return False
+    for name, value in changes.items():
+        if line["by"] == "user":
+            question["ruled"].add(name)
+        elif name in question["ruled"]:
+            continue  # The user settled this one, whichever line landed last.
+        elif name == "better":
+            question["agent_better"] = value
+        question[name] = value
+    return True
 
 
 def load() -> tuple[dict[str, dict[str, Any]], int]:
-    """Return the latest record for each question, and how many lines were unreadable."""
+    """Return each question's current verdict, and how many lines were unusable."""
     path = trial_path()
-    latest: dict[str, dict[str, Any]] = {}
+    questions: dict[str, dict[str, Any]] = {}
     skipped = 0
     if not path.exists():
-        return latest, skipped
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
+        return questions, skipped
+    for text in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not text.strip():
             continue
         try:
-            record = json.loads(line)
-        except ValueError:
-            record = None
-        if is_valid(record):
-            latest[record["id"]] = record
-        else:
-            skipped += 1
-    return latest, skipped
+            line = json.loads(text)
+        except (ValueError, RecursionError):
+            line = None
+        skipped += not apply_line(questions, line)
+    return questions, skipped
 
 
 def append(record: dict[str, Any]) -> None:
-    """Append one line. A single O_APPEND write keeps concurrent sessions from mixing."""
+    """Append one line. A single O_APPEND write keeps concurrent sessions from mixing.
+
+    The newline goes first so that a line cut short by a crash cannot swallow this one.
+    """
     path = trial_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, sort_keys=True) + "\n"
+    line = "\n" + json.dumps(record, sort_keys=True)
     handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         os.write(handle, line.encode("utf-8"))
@@ -148,9 +182,12 @@ def command_revise(args: argparse.Namespace) -> None:
     }
     if not changes:
         raise TrialError("nothing to revise; pass at least one verdict option")
-    if current["by"] == "user" and not args.by_user:
-        raise TrialError("the user already ruled on this one; only --by-user can change it")
-    append({**current, **changes, "ts": now(), "by": "user" if args.by_user else "agent"})
+    settled = sorted(current["ruled"] & set(changes))
+    if settled and not args.by_user:
+        raise TrialError(
+            f"the user already settled {', '.join(settled)}; only --by-user can change that"
+        )
+    append({"id": args.id, "ts": now(), "by": "user" if args.by_user else "agent", **changes})
     print(f"Revised {args.id}.")
 
 
@@ -169,19 +206,23 @@ def tally(records: list[dict[str, Any]], model: str) -> str:
 
 
 def command_summary(_args: argparse.Namespace) -> None:
-    latest, skipped = load()
-    print(progress_line(len(latest)))
+    questions, skipped = load()
+    print(progress_line(len(questions)))
     if skipped:
         print(f"Skipped {skipped} unreadable line(s).")
     pairs: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for record in latest.values():
+    for record in questions.values():
         first, second = sorted((record["a"], record["b"]))
         pairs[first, second].append(record)
     # Compare only within a pair. A model that faced a weaker partner would otherwise
     # look better than one that faced a stronger partner.
     for pair, records in sorted(pairs.items(), key=lambda item: -len(item[1])):
-        ruled = sum(record["by"] == "user" for record in records)
-        print(f"\n{pair[0]} vs {pair[1]}: {len(records)} question(s), {ruled} ruled by the user")
+        ruled = [record for record in records if "better" in record["ruled"]]
+        differed = sum(record["better"] != record["agent_better"] for record in ruled)
+        print(
+            f"\n{pair[0]} vs {pair[1]}: {len(records)} question(s), "
+            f"{len(ruled)} ruled by the user, {differed} of those against the agent"
+        )
         groups = [("all", records)]
         groups += [(kind, [r for r in records if r["type"] == kind]) for kind in TYPES]
         for name, group in groups:

@@ -6,7 +6,7 @@ Portable agent skills for coding agents such as Codex and Claude Code.
 
 | Skill | What it does |
 | --- | --- |
-| [`request-pov`](request-pov/) | Gets an independent second opinion from a model in another AI lineage through OpenRouter. |
+| [`request-pov`](request-pov/) | Gets independent second opinions from models in other AI lineages through OpenRouter. |
 | [`agent-pr-review-link`](agent-pr-review-link/) | Hands a pull request to the other AI lineage for review, verified against the exact head, under the global [review tiers](agent-pr-review-link/REVIEW-TIERS.md). |
 
 ## Install `request-pov`
@@ -66,8 +66,8 @@ Anthropic challenge about this approach?”
 Without a specified model, the skill asks two reviewers from different lineages in
 parallel: Gemini and Astra when called from Claude / an Anthropic agent, Gemini and
 the latest Opus when called from Codex / an OpenAI agent. Each is a separate paid
-request, and each company receives the question. Ask for one reviewer, or name a
-model or vendor, to send only one.
+request, and each company receives the question; your agent names them before it
+sends. Ask for one reviewer, or name a model or vendor, to send only one.
 
 Gemini is pinned to `google/gemini-4-carbon` and Astra to `openai/gpt-6.3-astra`.
 Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest` alias.
@@ -79,10 +79,12 @@ class directly — `opus`, `sonnet`, `fable`, `astra`, `sol`, `terra`, `gemini`,
 Use request-pov to ask sol to challenge this migration plan.
 ```
 
-Model slugs can be changed with `POV_ANTHROPIC_MODEL`, `POV_OPENAI_MODEL`,
-`POV_GOOGLE_MODEL`, `POV_XAI_MODEL`, or the helper's `--model` option. The helper refuses a target in
-the same lineage as the calling agent unless you explicitly allow it, so a
-cross-lineage request cannot quietly become a self-review.
+The helper's `--model` option accepts any slug, and `POV_ANTHROPIC_MODEL`,
+`POV_OPENAI_MODEL`, `POV_GOOGLE_MODEL`, and `POV_XAI_MODEL` change what its
+`--lineage` option picks. They do not change the skill's two default reviewers,
+which are fixed model classes. The helper refuses a target in the same lineage as
+the calling agent unless you explicitly allow it, so a cross-lineage request cannot
+quietly become a self-review.
 
 Your agent states its own position before it asks, so you can see whether the
 outside reply changed it. For an open decision, it leaves its preference out of
@@ -92,9 +94,9 @@ the question.
 
 After a two-reviewer question, your agent says which reply was more useful and logs
 the verdict to `~/.config/request-pov/trial.jsonl`. The log holds model names, counts
-and fixed words, and has no field for the question or the replies. Tell your agent
-when you disagree; your verdict replaces its own. At 50 questions it tells you a
-review is due:
+and fixed words, has no field for the question or the replies, and never leaves your
+machine. You can delete it at any time. Tell your agent when you disagree; your
+verdict replaces its own. At 50 questions it tells you a review is due:
 
 ```bash
 python3 request-pov/scripts/pov_trial.py summary
