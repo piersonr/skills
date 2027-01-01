@@ -198,6 +198,11 @@ class TrialTests(unittest.TestCase):
             stdout = self.run_trial("revise", entry_id, "--reviewer", GROK, "3", "0", "--better",
                                     GROK, "--changed", "none")[1]
         self.assertIn("The user settled better without the new reviewer; ask them again", stdout)
+        # The reminder is not repeated on other revisions, but lasts if one more reviewer joins.
+        self.assertNotIn("ask them", self.run_trial("revise", entry_id, "--better", GEMINI)[1])
+        stdout = self.run_trial("revise", entry_id, "--reviewer", OPUS, "1", "0", "--better",
+                                OPUS, "--changed", "none")[1]
+        self.assertIn("The user settled better without the new reviewer; ask them again", stdout)
 
     def test_a_revision_that_missed_a_new_reviewer_changes_nothing(self) -> None:
         for late in (

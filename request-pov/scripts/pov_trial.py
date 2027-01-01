@@ -149,7 +149,7 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
         return True
     if known != {*asked}:
         kept = still_settled(question, known)
-        question["reopened"] = question["settled"] - kept
+        question["reopened"] = question.get("reopened", set()) | (question["settled"] - kept)
         question["settled"] = kept
         question["agent_better"] = None  # Nobody has judged this line-up yet.
     for part, value in parts_of(changes).items():
