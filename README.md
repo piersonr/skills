@@ -66,8 +66,8 @@ Anthropic challenge about this approach?”
 Without a specified model, the skill asks two reviewers from different lineages in
 parallel: Gemini and Astra when called from Claude / an Anthropic agent, Gemini and
 the latest Opus when called from Codex / an OpenAI agent. Each is a separate paid
-request, and each company receives the question; your agent names them before it
-sends. Ask for one reviewer, or name a model or vendor, to send only one.
+request, and your agent names the models before it sends. Ask for one reviewer, or
+name a model or vendor, to send only one.
 
 Gemini is pinned to `google/gemini-4-carbon` and Astra to `openai/gpt-6.3-astra`.
 Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest` alias.
@@ -105,7 +105,9 @@ python3 request-pov/scripts/pov_trial.py summary
 ## What leaves your machine
 
 The question and any context files you deliberately include are sent to
-OpenRouter and each selected model provider. The skill:
+OpenRouter and to the company it picks to run each selected model. That is not always
+the company that made the model: Opus usually runs on Amazon's cloud. Ruling out a
+vendor rules out its models, not its hosting. The skill:
 
 - does not give the outside model access to your workspace;
 - blocks common credential patterns and credential-like files;

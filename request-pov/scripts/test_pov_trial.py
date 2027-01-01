@@ -173,8 +173,40 @@ class TrialTests(unittest.TestCase):
                         "revise", entry_id, "--by-user", "--better", "b"
                     )
                 self.assertEqual((2, ""), (status, stdout))
-                self.assertIn("archived before", stderr)
+                self.assertIn("archived at the same moment", stderr)
                 self.assertEqual(restarted, self.path.exists())
+
+    def test_an_entry_cut_short_is_not_reported_as_saved(self) -> None:
+        entry_id = self.add_id()
+        real_write = os.write
+
+        def half_write(handle: int, data: bytes) -> int:
+            return real_write(handle, data[: len(data) // 2])
+
+        with mock.patch.object(pov_trial.os, "write", half_write):
+            for status, stdout, stderr in (
+                self.add(), self.run_trial("revise", entry_id, "--by-user", "--better", "b"),
+            ):
+                self.assertEqual((2, ""), (status, stdout))
+                self.assertIn("cut short", stderr)
+        self.assertIn("Trial: 2 of 50", self.add()[1])
+        self.assertEqual("a", pov_trial.load()[0][entry_id]["better"])
+
+    def test_an_existing_log_is_made_owner_only_again(self) -> None:
+        self.add_id()
+        self.path.chmod(0o644)
+        self.add_id()
+        self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_revise_names_the_model_that_now_wins(self) -> None:
+        entry_id = self.add_id()
+        for better, name in (("b", ASTRA), ("tie", "tie")):
+            stdout = self.run_trial("revise", entry_id, "--by-user", "--better", better)[1]
+            self.assertIn(f"Better reviewer: {name}.", stdout)
+
+    def test_an_unknown_host_can_log(self) -> None:
+        self.add_id(caller="unknown")
+        self.assertEqual((1, 0), (len(pov_trial.load()[0]), pov_trial.load()[1]))
 
     def test_simultaneous_sessions_lose_nothing(self) -> None:
         script = str(Path(pov_trial.__file__).resolve())

@@ -137,12 +137,16 @@ def append(record: dict[str, Any], *, create: bool) -> None:
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
         flags |= os.O_CREAT
-    line = "\n" + json.dumps(record, sort_keys=True)
+    line = ("\n" + json.dumps(record, sort_keys=True)).encode("utf-8")
     handle = os.open(path, flags, 0o600)
     try:
-        os.write(handle, line.encode("utf-8"))
+        if hasattr(os, "fchmod"):  # The mode above applies only to a new file.
+            os.fchmod(handle, 0o600)
+        complete = os.write(handle, line) == len(line)
     finally:
         os.close(handle)
+    if not complete:
+        raise TrialError("the entry was cut short, so it was not saved; is the disk full?")
 
 
 def now() -> str:
@@ -195,12 +199,13 @@ def command_revise(args: argparse.Namespace) -> None:
     # Another session may archive the log between the read above and this write.
     try:
         append({"id": args.id, "ts": now(), "by": author, **changes}, create=False)
-        saved = args.id in load()[0]
+        revised = load()[0].get(args.id)
     except FileNotFoundError:
-        saved = False
-    if not saved:
-        raise TrialError("the log was archived before this could be saved; nothing was revised")
-    print(f"Revised {args.id}.")
+        revised = None
+    if revised is None:
+        raise TrialError("the log was archived at the same moment; this may not have been saved")
+    better = revised["better"]
+    print(f"Revised {args.id}. Better reviewer: {revised.get(better, better)}.")
 
 
 def tally(records: list[dict[str, Any]], model: str) -> str:
