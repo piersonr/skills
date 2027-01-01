@@ -80,6 +80,16 @@ Model slugs can be changed with `POV_ANTHROPIC_MODEL`, `POV_OPENAI_MODEL`,
 the same lineage as the calling agent unless you explicitly allow it, so a
 cross-lineage request cannot quietly become a self-review.
 
+Your agent states its own position before it asks, so you can see whether the
+outside reply changed it. For an open decision, it leaves its preference out of
+the question. Ask for a second family to send the same question to two vendors:
+
+```text
+Use request-pov to get two outside opinions on these three options.
+```
+
+The second reviewer defaults to Grok. Each reviewer is a separate paid request.
+
 ## What leaves your machine
 
 The question and any context files you deliberately include are sent to
