@@ -16,7 +16,9 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -264,11 +266,17 @@ def read_text_file(path: Path, label: str) -> str:
         or lower_name in BLOCKED_CREDENTIAL_FILENAMES
         or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
     ):
-        raise PovError(f"Refusing to send credential-like {label}: {path}")
+        raise PovError(f"Refusing to send a credential-like {label}.")
     try:
         return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise PovError(f"Could not read {label} {path}: {exc}") from exc
+    except FileNotFoundError as exc:
+        raise PovError(f"Could not find {label}. Check the path.") from exc
+    except PermissionError as exc:
+        raise PovError(f"Permission denied reading {label}. Check file access.") from exc
+    except UnicodeError as exc:
+        raise PovError(f"Could not decode {label}. Use UTF-8 text.") from exc
+    except OSError as exc:
+        raise PovError(f"Could not read {label}. Check the file and its permissions.") from exc
 
 
 def contains_likely_secret(text: str) -> bool:
@@ -278,6 +286,158 @@ def contains_likely_secret(text: str) -> bool:
 def contains_hard_secret(text: str) -> bool:
     """Detect credentials that explicit context overrides must never bypass."""
     return any(pattern.search(text) for pattern in HARD_SECRET_PATTERNS)
+
+
+# Scan locally. Keep matches out of exceptions, diagnostics and request history.
+# Use bounded repetitions on untrusted text (up to 200 KiB by default).
+# Recognize snake_case and camelCase prefixes even under re.I.
+_FIELD_START = r"(?:\b|(?<=_)|(?-i:(?<=[a-z])(?=[A-Z])))"
+_FIELD_VALUE = r"""["']?(?:\*\*)?\s*[:=](?:\*\*)?\s*["']?"""
+_LABEL_VALUE = rf"(?:{_FIELD_VALUE}|[ \t]+)"
+# Exempt only the service account prefix in SCP-style and SSH Git URLs.
+_GIT_REMOTE_USER = re.compile(
+    r"(?<![\w.+%-])git@(?=[\w.-]{1,253}:[\w.-]{1,100}/)"
+    r"|(?<=ssh://)git@(?=[\w.-]{1,253}/)"
+)
+# A lowercase function word typically signals prose. Match whole words only
+# so a street named "The Avenue" or "Blythe Street" is still screened.
+_STREET_WORD = r"(?!(?-i:in|the|same|are|can|is|a|this|that)\b)[\w.'-]{1,40}"
+# Context matters for bare numbers. Never exempt a whole URL or line.
+_TECHNICAL_NUMBER_PREFIX = re.compile(
+    r"""(?:/actions/runs/(?:\d+/job/)?|#(?:issuecomment-|discussion_r|pullrequestreview-)"""
+    r"""|(?:\b|_)bytes?["']?\s*[:=]\s*["']?)\Z""", re.I
+)
+_BREAKPOINT_PREFIX = re.compile(r"\bbreakpoints?[\s:=]+\Z", re.I)
+PII_PATTERNS = {
+    "email": re.compile(r"[\w+'%-]@(?:[\w-]{1,63}\.){1,10}[^\W\d_]{2,63}\b"),
+    "social_security_number": re.compile(
+        r"(?<!\d)\d{3}[- ]\d{2}[- ]\d{4}(?!\d)"
+        r"|" + _FIELD_START + r"(?:ssn|social[ _-]security(?:[ _-]number)?)\b"
+        + _LABEL_VALUE + r"\d{9}\b",
+        re.I,
+    ),
+    "phone": re.compile(
+        r"(?<!\w)(?:\+?1[-. ]?)?(?:\(\d{3}\)[-. ]?\d{3}[-. ]?\d{4}"
+        r"|\d{3}[-. ]\d{3}[-. ]\d{4}"
+        # Exclude common 32-bit integer limits and dated builds from bare numbers.
+        # Explicit phone fields below still take precedence.
+        r"|(?!(?:214748364[78]|429496729[56])\b)"
+        r"(?!(?<=build )20\d{2}(?:0[1-9]|1[0-2])[0-3]\d[0-2]\d)[2-9]\d{2}[2-9]\d{6})(?!\w)"
+        # A date on an added diff line also has a leading plus.
+        r"|(?<!\w)(?!^\+(?:19|20)\d{2}[-.]?(?:0[1-9]|1[0-2])[-.]?[0-3]\d\b)"
+        r"\+\d(?:[-. ()]{0,3}\d){7,14}(?!\w)"
+        r"|" + _FIELD_START + r"(?:phone|mobile|tel|fax)(?:[ _-]?number)?\b"
+        + _LABEL_VALUE + r"\d(?:[-. ]?\d){6,14}\b",
+        re.I | re.M,
+    ),
+    "birth_date": re.compile(
+        _FIELD_START + r"(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b" + _LABEL_VALUE
+        + r"(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{8}|[a-z]{3,9} +\d{1,2},? +\d{4})(?:\b|T\d{2}:)",
+        re.I,
+    ),
+    "personal_name": re.compile(
+        # A lowercase YAML 'name' key commonly describes a job or step.
+        r"""(?:(?<![\w-])(?:(?-i:Name|NAME)|["']name["']|contact|name(?=[ \t]*=))""" + _FIELD_VALUE
+        + r"|\bmy name is +)"
+        # Generic labels also appear in code and prose. Preserve accented initials.
+        + r"(?-i:(?![a-z]))[^\W\d_](?:[^\W\d_]|['’-]){1,40} +(?:[^\W\d_]\.? +)?"
+        r"(?-i:(?![a-z]))[^\W\d_](?:[^\W\d_]|['’-]){1,40}\b"
+        r"|" + _FIELD_START
+        # Limit the slug exception to a quoted GitHub-style full_name field.
+        + r'(?!(?<=")full_name"\s*:\s*"(?-i:[a-z0-9_.-]+/[a-z0-9_.-]+)")'
+        + r"(?:(?:first|last|(?<!repository_)(?<!repo_)full|given|family|patient|customer|member|attendee)"
+        r"[ _-]?name|patient)\b" + _FIELD_VALUE
+        # Only recognize model field constructors, not parenthesized personal notes.
+        + r"(?!(?:null|none|redacted|removed|anonymous|unknown|str|string|optional|varchar|nvarchar|text)\b)"
+        r"(?!models\.\w+Field\()[^\W\d_]",
+        re.I,
+    ),
+    "personal_id": re.compile(
+        _FIELD_START + r"(?:mrn|medical[ _-]?record[ _-]?number|patient[ _-]?id|passport[ _-]?(?:number|no))\b"
+        + _FIELD_VALUE + r"(?=[\w-]{0,20}\d)[\w-]{3,}\b",
+        re.I,
+    ),
+    "street_address": re.compile(
+        r"\b\d{1,6} +(?:"
+        rf"(?:{_STREET_WORD} +){{1,5}}"
+        r"(?:street|st|avenue|ave|boulevard|blvd|dr|rd|lane|ln|ct|pl)"
+        # Common verbs and nouns as suffixes need a short name or stronger
+        # evidence (capitalized or numbered components before the final word).
+        r"|(?!(?:[kmgt]i?b +drive|more +way)\b)"
+        r"(?-i:[A-Z0-9][\w.'-]{0,39} +){0,4}" + _STREET_WORD + r" +"
+        r"(?:drive|road|court|way|place))\b",
+        re.I,
+    ),
+    "home_directory": re.compile(
+        r"(?<![\w.])(?:/(?:Users|home)/|(?i:[a-z]:[\\/]+users[\\/]+|/(?:(?:mnt|cygdrive)/)?[a-z]/users/))[\w.-]+"
+    ),
+}
+# Check every plausible length and overlapping start. A greedy run can swallow
+# an adjacent numeric column, expiration date or security code.
+_CARD_CANDIDATES = tuple(
+    re.compile(rf"(?<!\w)(?=(\d(?:[ -]?\d){{{length - 1}}})(?!\w))")
+    for length in range(13, 20)
+)
+# For unlabeled, separated numbers, distinguish card layouts from numeric tables.
+_CARD_GROUPS = re.compile(r"(?:\d{4}[ -]){3}\d{1,4}(?:[ -]\d{1,3})?|\d{4}[ -]\d{6}[ -]\d{4,5}")
+_CARD_LABEL = re.compile(
+    r"""\b(?:(?:(?:credit|debit|payment)[ _-]?)?(?:card|cc)(?:[ _-]?(?:number|no|num))?|pan)"""
+    r"""["']?[\s:=#-]*["']?\Z""",
+    re.I,
+)
+
+
+def detect_pii(text: str) -> str | None:
+    """Return only the first category. Free-form names and indirect identifiers need review."""
+    # Decoding can both reveal and obscure matches. Always inspect the original first.
+    category = _scan_pii(text)
+    if category:
+        return category
+    normalized = unicodedata.normalize("NFKC", urllib.parse.unquote(text))
+    normalized = re.sub(r"[\u200b-\u200d\ufeff]", "", normalized)
+    normalized = re.sub(r"[\u2010-\u2015\u2212]", "-", normalized)
+    return _scan_pii(normalized) if normalized != text else None
+
+
+def _scan_pii(text: str) -> str | None:
+    for category, pattern in PII_PATTERNS.items():
+        target = _GIT_REMOTE_USER.sub(" ", text) if category == "email" else text
+        for match in pattern.finditer(target):
+            if category == "phone":
+                start = match.start()
+                prefix = target[max(0, start - 64):start]
+                if match.group().isdecimal() and _TECHNICAL_NUMBER_PREFIX.search(prefix):
+                    continue
+                if re.fullmatch(r"\d{3} \d{3} \d{4}", match.group()) and _BREAKPOINT_PREFIX.search(prefix):
+                    continue
+            return category
+    for match in (m for pattern in _CARD_CANDIDATES for m in pattern.finditer(text)):
+        candidate = match.group(1)
+        if not _CARD_LABEL.search(text, max(0, match.start() - 64), match.start()):
+            if candidate.isdecimal():
+                # Unix times from 1 to 2 billion seconds (2001–2033) often pass
+                # Luhn in ms, µs or ns.
+                if len(candidate) in (13, 16, 19) and candidate.startswith("1"):
+                    continue
+            elif not _CARD_GROUPS.fullmatch(candidate):
+                continue
+        digits = [int(c) for c in candidate if c.isdecimal()]
+        doubled = [2 * n for n in digits[-2::-2]]
+        total = sum(digits[-1::-2]) + sum(n - 9 if n > 9 else n for n in doubled)
+        if len(set(digits)) > 1 and total % 10 == 0:
+            return "payment_card"
+    return None
+
+
+def reject_pii(text: str) -> None:
+    category = detect_pii(text)
+    if category:
+        raise PovError(
+            f"Possible personal information detected ({category}). "
+            "Remove identifying details and check the revised input before sending.",
+            "pii_detected",
+            metadata={"category": category},
+        )
 
 
 def assemble_prompt(question: str, contexts: list[tuple[Path, str]]) -> str:
@@ -764,7 +924,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--allow-sensitive-context",
         action="store_true",
-        help="Override likely-secret detection after explicit user approval",
+        help="Override likely-secret detection after explicit user approval. PII remains blocked.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate without sending a request")
     parser.add_argument("--json", action="store_true", help="Reserve stdout for one JSON document")
@@ -900,6 +1060,9 @@ def _print_result(result: dict[str, Any], json_mode: bool) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    # Earlier validation errors can include the CLI model in JSON diagnostics.
+    if args.model:
+        reject_pii(args.model)
     if (
         args.max_context_bytes <= 0
         or args.max_completion_tokens <= 0
@@ -919,8 +1082,8 @@ def _run(args: argparse.Namespace) -> int:
         raise PovError("The question is empty")
 
     contexts = [
-        (path.resolve(), read_text_file(path.resolve(), "context file"))
-        for path in args.context_file
+        (path.resolve(), read_text_file(path.resolve(), f"context file {index}"))
+        for index, path in enumerate(args.context_file, start=1)
     ]
     prompt = assemble_prompt(question, contexts)
     prompt_bytes = len(prompt.encode("utf-8"))
@@ -934,6 +1097,7 @@ def _run(args: argparse.Namespace) -> int:
             "Credential material detected; remove it before sending context.",
             "credential_detected",
         )
+    reject_pii(prompt)
     if contains_likely_secret(prompt) and not args.allow_sensitive_context:
         raise PovError(
             "Likely secret material detected; redact it or rerun only after explicit user approval "
@@ -969,6 +1133,8 @@ def _run(args: argparse.Namespace) -> int:
         or get_setting(MODEL_ENV_VARS[args.lineage], env_files)
         or DEFAULT_MODELS[args.lineage]
     )
+    if not args.model:
+        reject_pii(model)
     validate_model_lineage(args.lineage, model)
     payload = build_payload(
         model,
@@ -985,7 +1151,7 @@ def _run(args: argparse.Namespace) -> int:
             "retryable": False,
             **_base_metadata(args, model),
             "prompt_bytes": prompt_bytes,
-            "context_files": [str(path) for path, _ in contexts],
+            "context_files": [f"Evidence {i}" for i in range(1, len(contexts) + 1)],
             "provider_policy": payload["provider"],
         }
         if args.json:
@@ -1089,7 +1255,7 @@ def _error_result(exc: PovError, args: argparse.Namespace | None) -> dict[str, A
         "message": exc.message,
         "metadata": exc.metadata,
     }
-    if args is not None:
+    if args is not None and exc.diagnostic_code != "pii_detected":
         result["requested_lineage"] = getattr(args, "lineage", None)
         result["requested_model"] = exc.metadata.get("requested_model") or getattr(
             args, "model", None

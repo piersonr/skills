@@ -929,6 +929,247 @@ class RequestPovTests(PovFixture):
         self.assertEqual(0, status)
         self.assertEqual("custom/model-alias", json.loads(stdout.getvalue())["requested_model"])
 
+    def test_pii_categories(self) -> None:
+        examples = {
+            "email": (
+                "qa+tag@example.invalid", "mailto:qa%40example.invalid",
+                "ｑａ＠example.invalid", "qa@\u200bexample.invalid",
+            ),
+            "phone": (
+                "(202) 555-0123", "+1-202-555-0123", "2025550123", "123-456-7890",
+                "+44 20 7946 0123", "mobile_number=0123456789",
+            ),
+            "social_security_number": ("000-12-3456", "SSN 000123456", '{"ssn": "000123456"}'),
+            "birth_date": ("DOB: 01/02/2000", '"dateOfBirth": "2000-01-02"'),
+            "personal_name": ("Name: Alex Example", "Full name: Test Person", '{"first_name":"Zoë"}'),
+            "personal_id": ("MRN: TEST-1234", "patient_id=99999"),
+            "street_address": ("123 Example Street", "12 North Test Rd."),
+            "home_directory": ("/Users/example/Desktop", "/home/tester/log", r"C:\Users\tester\file"),
+            "payment_card": ("4111 1111 1111 1111", "378282246310005"),
+        }
+        for category, samples in examples.items():
+            for index, sample in enumerate(samples):
+                with self.subTest(category=category, index=index):
+                    self.assertEqual(category, request_pov.detect_pii(sample))
+
+    def test_unicode_and_prefixed_personal_fields(self) -> None:
+        examples = {
+            "phone": ["202\u2011555\u20110123", "user_mobile=0123456789"],
+            "social_security_number": ["000\u201312\u20133456", "user_ssn=000123456"],
+            "payment_card": ["4111\u20141111\u20141111\u20141111"],
+            "birth_date": ["patient_dob: 2000-01-02"],
+            "personal_id": ["clinic_patient_id=99999"],
+            "personal_name": [
+                "customer_first_name: Zoe", 'name = "Alex-Jane Example"',
+                "Name: Alex O'Example", "Name: Alex O’Example", "Name: Alex J. Example",
+                "Name: Émile Example", "**Name:** Alex Example", "**Name**: Alex Example",
+            ],
+        }
+        for category, values in examples.items():
+            for index, value in enumerate(values):
+                with self.subTest(category=category, index=index):
+                    self.assertEqual(category, request_pov.detect_pii(value))
+
+    def test_specific_labels_keep_screening_ambiguous_values(self) -> None:
+        for sample in (
+            "patient_name: Smith/Jones", "patient: Example(45M)", "first_name: Zoe(she/her)",
+            "userFirstName: Zoe", "full_name: Smith/Jones", '"full_name": "Smith/Jones"',
+            '"patient_name": "smith/jones"', "last_name: Example(30)",
+        ):
+            self.assertEqual("personal_name", request_pov.detect_pii(sample))
+        self.assertEqual("social_security_number", request_pov.detect_pii("userSsn=000123456"))
+        self.assertEqual("birth_date", request_pov.detect_pii("patientDob: 2000-01-02"))
+        self.assertEqual("phone", request_pov.detect_pii('"id": 2345678901'))
+
+    def test_technical_fields_do_not_hide_nearby_personal_fields(self) -> None:
+        examples = (
+            "https://github.com/o/r/actions/runs/5298725240",
+            "https://github.com/o/r/pull/1#issuecomment-2345678901",
+            "https://github.com/o/r/pull/1#pullrequestreview-2345678901",
+            "https://github.com/o/r/actions/runs/123/job/2345678901",
+            "max_bytes = 8589934592", "breakpoints 375 768 1024",
+            "The host has a 500 GB drive", "Is there 1 more way to do this?",
+            "last_name = models.CharField(max_length=30)", "first_name: varchar(20)",
+            '"full_name": "acme/widgets"', "repository_full_name: Example Project",
+        )
+        for sample in examples:
+            with self.subTest(sample=sample):
+                self.assertIsNone(request_pov.detect_pii(sample))
+                self.assertEqual("phone", request_pov.detect_pii(sample + " phone=2025550123"))
+                self.assertEqual("personal_name", request_pov.detect_pii(sample + " first_name: Zoe"))
+
+    def test_context_file_errors_use_safe_numbers(self) -> None:
+        clean = self.config_home / "valid.txt"
+        clean.write_text("Review", encoding="utf-8")
+        for name in ("private-missing.txt", "private-credential.key", "private-unreadable.txt"):
+            path = self.config_home / name
+            if name.endswith("unreadable.txt"):
+                path.write_bytes(b"\xff")
+            status, stdout, stderr = self.invoke(self.base_args(
+                "--context-file", str(clean), "--context-file", str(path), "--dry-run", "--json"
+            ))
+            self.assertEqual(2, status)
+            self.assertIn("context file 2", json.loads(stdout)["message"])
+            self.assertNotIn("private-", stdout + stderr)
+            self.assertNotIn(str(self.config_home), stdout + stderr)
+
+    def test_adjacent_numeric_fields_do_not_hide_payment_cards(self) -> None:
+        for number in ("4111 1111 1111 1111", "4111111111111111"):
+            for line in (f"card={number} 12/30", f"{number} 123", f"12 {number}"):
+                self.assertEqual("payment_card", request_pov.detect_pii(line))
+
+    def test_personal_fields_in_logs(self) -> None:
+        for path in ("HOME=/Users/example", "cd /home/tester", r"C:\\Users\\example\\file",
+                     "C:/Users/example/", r"c:\users\example", "file:///Users/example/file"):
+            self.assertEqual("home_directory", request_pov.detect_pii(path))
+        self.assertEqual("birth_date", request_pov.detect_pii("DOB: 2000-03-03T00:00:00Z"))
+        self.assertEqual("personal_name", request_pov.detect_pii('{"name": "Alex Example"}'))
+        self.assertEqual("phone", request_pov.detect_pii("phone=2147483647"))
+        self.assertEqual("email", request_pov.detect_pii("git@example.invalid"))
+        self.assertEqual("email", request_pov.detect_pii("git@host.invalid:org/repo qa@example.invalid"))
+        self.assertEqual("street_address", request_pov.detect_pii("42 Example Way"))
+
+    def test_lowercase_and_structured_personal_fields(self) -> None:
+        for field in ('name = "Alex Example"', 'NAME: Alex Example'):
+            self.assertEqual("personal_name", request_pov.detect_pii(field))
+        for address in ("123 main road", "42 maple drive", "12 Old mill road",
+                        "12 The Avenue", "5 The Street", "14 The Drive", "42 Blythe Street"):
+            self.assertEqual("street_address", request_pov.detect_pii(address))
+        for path in ("/mnt/c/Users/example/file", "/c/Users/example", "/cygdrive/c/Users/example"):
+            self.assertEqual("home_directory", request_pov.detect_pii(path))
+        for grouped in ("3782 822463 10005", "4111-1111-1111-1111", "card=41 11111111111111"):
+            self.assertEqual("payment_card", request_pov.detect_pii(grouped))
+
+    def test_ordinary_code_and_prose_are_allowed(self) -> None:
+        samples = (
+            "Run 3 tests in the same way", "2 steps in the right place",
+            "5 engineers can drive", "17 PRs are in place", "Repository name: Project Atlas",
+            "const name = await getName();", '{"name": "my package"}',
+            "Contact: the support team", "my name is not important",
+            "- name: Run Tests", "name: Build Release", "name: Unit Tests",
+            "first_name: string", "full_name: str", "git@github.com:org/repo.git",
+            "INT32_MAX = 2147483647", "UINT32_MAX = 4294967295",
+            "@@ change @@\n+2025-04-09 release", "+20250409", "+1999-12-31", "+2025.04.09",
+            "1 2 3 4 5 6 7 8 9 10 11 12 13", "12 1700000000004 15",
+            "INT32_MIN = -2147483648", "4294967296", "ssh://git@github.com/org/repo.git",
+            "3 people crossed the street", "2 cars in the lane",
+            "Phase 2 will take place", "Fix 2 bugs this way", "In 2025 we took a different road",
+            "Leave version 2 in place", "Is option 2 the way to go?",
+            "Options 1 and 2 are way faster", "3 jobs in one lane", "2 cars in each lane",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertIsNone(request_pov.detect_pii(sample))
+
+    def test_raw_and_normalized_inputs_are_both_screened(self) -> None:
+        # Percent decoding can remove an email boundary or replace a local-part character.
+        for sample in ("qa@example.invalid%31", "qa%ff@example.invalid", "qa%40example.invalid"):
+            status, stdout, stderr = self.invoke(
+                ["--model-class", "opus", "--prompt", sample, "--json", "--allow-sensitive-context"]
+            )
+            self.assertEqual(2, status)
+            self.assertEqual("pii_detected", json.loads(stdout)["diagnostic_code"])
+            self.assertNotIn("example.invalid", stdout + stderr)
+        self.assertEqual([], self.history_lines())
+
+    def test_dry_run_labels_never_include_paths(self) -> None:
+        directory = self.config_home / "private-directory"
+        directory.mkdir()
+        args = self.base_args("--dry-run")
+        for name in ("first-private-file", "second-private-file"):
+            evidence = directory / name
+            evidence.write_text("Review this plan", encoding="utf-8")
+            args.extend(["--context-file", str(evidence)])
+        for flags in ([], ["--json"]):
+            status, stdout, stderr = self.invoke(args + flags)
+            self.assertEqual(0, status)
+            self.assertNotIn("private-directory", stdout + stderr)
+            self.assertNotIn("private-file", stdout + stderr)
+            self.assertIn("Evidence 1", stdout)
+            self.assertIn("Evidence 2", stdout)
+            if flags:
+                self.assertEqual(["Evidence 1", "Evidence 2"], json.loads(stdout)["context_files"])
+        self.assertEqual([], self.history_lines())
+
+    def test_epoch_timestamps_are_not_cards(self) -> None:
+        # These millisecond, microsecond and nanosecond timestamps all pass Luhn.
+        for stamp in ("1700000000004", "1700000000000001", "1700000000000000004"):
+            self.assertIsNone(request_pov.detect_pii(stamp))
+            self.assertIsNone(request_pov.detect_pii(f'{{"timestamp":{stamp}}}'))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"card_number={stamp}"))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"ts={stamp}; card=4111111111111111"))
+
+    def test_payment_cards_still_block_at_timestamp_lengths(self) -> None:
+        for card in ("4222222222222", "5555555555554444", "4000000000000000006"):
+            self.assertEqual("payment_card", request_pov.detect_pii(card))
+            self.assertEqual("payment_card", request_pov.detect_pii(f"timestamp={card}"))
+
+    def test_pii_blocks_before_settings_or_transport_even_with_override(self) -> None:
+        sample = "private-marker@example.invalid"
+        evidence = self.config_home / "private-file.txt"
+        evidence.write_text(sample, encoding="utf-8")
+        clean = self.config_home / "clean.txt"
+        clean.write_text("Release notes", encoding="utf-8")
+        sources = (
+            ["--prompt", sample],
+            ["--prompt-file", str(evidence)],
+            ["--prompt", "Review", "--context-file", str(clean), "--context-file", str(evidence)],
+            ["--prompt", "Review", "--model", sample],
+        )
+        with mock.patch.object(request_pov, "get_setting") as settings, mock.patch.object(
+            request_pov, "wait_for_response"
+        ) as transport:
+            for index, source in enumerate(sources):
+                for flags in ([], ["--dry-run", "--allow-sensitive-context"],
+                              ["--allow-sensitive-context"]):
+                    with self.subTest(source=index, flags=flags):
+                        status, stdout, stderr = self.invoke(
+                            ["--lineage", "anthropic", "--json", *source, *flags]
+                        )
+                        self.assertEqual(2, status)
+                        self.assertNotIn("private-marker", stdout + stderr)
+                        self.assertNotIn(evidence.name, stdout + stderr)
+                        result = json.loads(stdout)
+                        self.assertEqual("pii_detected", result["diagnostic_code"])
+                        self.assertEqual({"category": "email"}, result["metadata"])
+                        self.assertFalse(result["retryable"])
+            settings.assert_not_called()
+            transport.assert_not_called()
+        self.assertEqual([], self.history_lines())
+
+    def test_other_input_errors_do_not_echo_personal_data(self) -> None:
+        marker = "private-marker@example.invalid"
+        cases = (
+            self.base_args("--model", marker, "--max-context-bytes", "1"),
+            self.base_args("--model", marker, "--caller-lineage", "anthropic"),
+            self.base_args("--context-file", str(self.config_home / marker)),
+        )
+        for index, args in enumerate(cases):
+            with self.subTest(index=index):
+                status, stdout, stderr = self.invoke([*args, "--json", "--dry-run"])
+                self.assertEqual(2, status)
+                self.assertNotIn("private-marker", stdout + stderr)
+
+    def test_pii_in_configured_model_is_not_echoed(self) -> None:
+        with mock.patch.dict(os.environ, {"POV_ANTHROPIC_MODEL": "private-marker@example.invalid"}):
+            status, stdout, stderr = self.invoke(self.base_args())
+        self.assertEqual(2, status)
+        self.assertIn("pii_detected", stderr)
+        self.assertNotIn("private-marker", stdout + stderr)
+        self.assertEqual([], self.history_lines())
+
+    def test_project_context_is_allowed(self) -> None:
+        question = (
+            "Review the nonpublic release of 17 PRs on 2025-04-09 at 12:30:00. "
+            "Issue DEV-1234, SHA 91a1234567890abc, version 3.12.1, port 8443. "
+            "Build 2025040901. 17 PRs are on the way. QA 13/14, ID 4111111111111112. Test first_name: [redacted]. "
+            "The change touches email, phone and birth date fields. "
+            "Package tool@1.2.3. See https://example.invalid/users/12345/profile."
+        )
+        status, stdout, _ = self.invoke(["--model-class", "opus", "--prompt", question, "--json"])
+        self.assertEqual(0, status)
+        self.assertEqual("Useful POV", json.loads(stdout)["pov"])
+
     def test_secret_and_oversized_context_protections(self) -> None:
         with self.assertRaises(request_pov.PovError) as secret_error:
             request_pov.run(

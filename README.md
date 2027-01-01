@@ -99,6 +99,7 @@ OpenRouter and the selected model provider. The skill:
 
 - does not give the outside model access to your workspace;
 - blocks common credential patterns and credential-like files;
+- checks questions, evidence and the selected model locally for likely personal information;
 - caps context at 200 KiB by default;
 - asks OpenRouter to use providers that deny data collection;
 - can require a zero-data-retention endpoint with `--zdr`;
@@ -112,10 +113,28 @@ guesswork. It never records your question, the response, or the paths of context
 files; the file is owner-only and never leaves your machine. Pass `--no-history`
 to turn it off.
 
-Those safeguards reduce accidental disclosure; they are not a substitute for
-reviewing what you send or for reading OpenRouter's and the model provider's
-current privacy terms. Do not send secrets, personal data, customer data, or
-confidential code without appropriate permission.
+The helper looks for common email, phone, US Social Security number,
+payment card, street address and home directory patterns, plus some labeled
+names, dates of birth and personal IDs. A match stops both dry runs and live
+requests with exit code 2 and `pii_detected`. The error identifies the category
+without printing the match. No flag overrides this check. Dry runs list
+evidence by number to keep local paths out of the output.
+
+The helper checks both original and normalized text. To avoid mistaking
+Unix timestamps for payment cards, the card check skips ungrouped 13-, 16-
+and 19-digit numbers starting with 1 unless it recognizes a card label.
+For separated numbers without labels it checks common card groupings.
+A lowercase YAML `name:` field can describe a job or a person. Check those
+fields manually, along with lowercase names after generic labels and names
+that resemble repository slugs in a JSON `full_name` field. The check can
+flag two-word job titles and phone-shaped IDs, and miss multiword lowercase
+addresses. Generalize ambiguous values before sharing.
+
+Review the text yourself before sharing. Patterns can flag harmless values
+and miss names in prose, unusual formats and identifying combinations.
+Remove personal information and secrets, then run `--dry-run` on the revised
+input. Check OpenRouter's and the provider's privacy terms and obtain any
+required permission for customer data or confidential code.
 
 ## What this is—and is not
 
