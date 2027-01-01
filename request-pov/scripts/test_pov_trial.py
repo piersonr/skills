@@ -119,6 +119,8 @@ class TrialTests(unittest.TestCase):
                 entry_id = self.add_id()
                 self.assertEqual(0, self.run_trial("revise", entry_id, *extra)[0])
                 self.assertEqual([GEMINI, ASTRA], self.question(entry_id)["better"])
+        self.run_trial("revise", entry_id, "--changed", ASTRA, "--changed", GEMINI)
+        self.assertEqual([ASTRA, GEMINI], self.question(entry_id)["changed"])
 
     def test_every_verdict_option_is_required_for_a_new_entry(self) -> None:
         full = ["--type", "ux", "--caller", "openai", "--reviewer", GEMINI, "0", "0",
@@ -355,6 +357,7 @@ class TrialTests(unittest.TestCase):
                 for change in (
                     {}, {"better": [OPUS]}, {"scores": {OPUS: [1, None]}}, {"scores": []},
                     {"better": [GEMINI], "ts": "the client asked"}, {"better": [GEMINI], "ts": 1},
+                    {"better": [GEMINI], "ts": f"{good['ts']} the client asked"},
                     {"better": [GEMINI], "note": "the client asked about refunds"},
                 )
             ),
@@ -371,6 +374,7 @@ class TrialTests(unittest.TestCase):
                     {"better": [OPUS]}, {"changed": {}}, {"type": ["ux"]}, {"by": "someone"},
                     {"caller": "someone"}, {"caller": ["openai"]}, {"caller": {}},
                     {"note": "the client asked about refunds"}, {"id": "the client asked"},
+                    {"id": "3" * 8 + " the client asked"},
                     {"scores": {GEMINI: [1, None], ASTRA: [0, 0]}},
                 )
             ),

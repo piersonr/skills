@@ -116,7 +116,8 @@ class PovFixture(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        def fake_call(_key: str, _payload: dict[str, object], _timeout: float) -> object:
+        def fake_call(_key: str, _payload: dict[str, object], timeout: float) -> object:
+            self.sent_timeout = timeout
             if delay:
                 time.sleep(delay)
             if isinstance(response, BaseException):
@@ -668,6 +669,9 @@ class RequestPovTests(PovFixture):
         for name in ("astra", "opus", "grok"):
             args = request_pov.parse_args(["--model-class", name, "--prompt", "x"])
             self.assertEqual((6000, 120.0), (args.max_completion_tokens, args.timeout))
+        for name, timeout in (("gemini", 300.0), ("astra", 120.0)):
+            self.invoke(["--model-class", name, "--prompt", "Review this harmless plan"])
+            self.assertEqual(timeout, self.sent_timeout)
 
     def test_explicit_budget_still_wins_over_the_effort_default(self) -> None:
         args = request_pov.parse_args(

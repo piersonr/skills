@@ -133,11 +133,11 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    discovering the ceiling by spending a request; 300 at `high` and 480 at `xhigh`/`max`
    are reasonable starting points, pending latency measurement.
 
-   Run any call above `medium` effort **detached**, in whatever background mode the harness
-   offers. The harness's own foreground command timeout is a second, independent limit,
-   and it is shorter than what a high-effort call may need: it terminates the helper before
-   the helper's own deadline applies, converting a clean, classified exit 5
-   (`request_timeout_state_unknown`) into an ambiguous exit 143
+   Run any call above `medium` effort, and every Gemini call, **detached**, in whatever
+   background mode the harness offers. The harness's own foreground command timeout is a
+   second, independent limit, and it is shorter than what those calls may need: it
+   terminates the helper before the helper's own deadline applies, converting a clean,
+   classified exit 5 (`request_timeout_state_unknown`) into an ambiguous exit 143
    (`request_interrupted_state_unknown`). Those two exits are the expensive ones — both mean
    the POST may already have been accepted and billed, so neither may be blindly retried,
    and a wrong guess buys a duplicate paid request. Detached execution removes the
@@ -159,7 +159,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    - `--better` is the reply that did most to improve your final answer, judged after you check its claims. It is not the one with more points, the one you read first, or the one that agrees with you. For a tie, name each model after one `--better`; use `none` if no reply helped.
    - `--changed` names every model whose reply changed the choice itself, not just added to it, or `none`.
    - If the user gives a verdict, whether or not it matches yours, run `python3 <skill-dir>/scripts/pov_trial.py revise <id> --by-user --better <model ...|none>` with their actual choice. If a claim later proves false, run `revise <id> --reviewer <model> - <false count>`; `-` keeps the other count.
-   - Log each question once. If a reviewer is added after that, `revise` the same entry with a `--reviewer` line for it, correct the others' unique counts, and decide `--better` and `--changed` again.
+   - Log each question once. If a reviewer is added after that, `revise` the same entry with a `--reviewer` line for it, correct the others' unique counts, and decide `--better` and `--changed` again. If the user already gave a verdict, leave `--better` out and ask them again.
    - The log is beside the helper's history file, outside the workspace. Where a sandbox blocks that, request write access for the exact `python3 <skill-dir>/scripts/pov_trial.py` prefix. If logging still fails, say so in the report and move on.
 7. Report. Lead with your final recommendation, then cover each reviewer briefly:
    - the external lineage and resolved model, and the provider that ran it when that is another company;
@@ -237,7 +237,7 @@ Treat the final `diagnostic_code`, `retryable`, and process exit code as one con
 Do not retry DNS or connection failures inside an offline sandbox; request network access.
 Exits `5`, `130`, and `143` are the expensive ones: each means the request may already have
 been accepted and billed remotely, so a retry can pay twice for one question. Prefer
-preventing them — an explicit `--timeout` and detached execution at high effort, per step 4 —
+preventing them — an explicit `--timeout` at high effort, and detached execution there and for Gemini, per step 4 —
 over deciding what to do once one has happened. When one does happen, report the diagnostic
 and let the user choose; do not retry on your own judgment, and do not describe a retry as
 safe merely because no output was printed.
