@@ -4,8 +4,8 @@ description: >-
   Request an independent second opinion from a model in another AI lineage through
   OpenRouter. Requires an explicit skill invocation or external signal — the user
   names another model, lineage, vendor, or asks for a second/outside/independent
-  opinion, or for two or more opinions or outside reviewers. DO NOT USE for a
-  bare "POV", "your POV", "your take", "opinion", "thoughts", or "weigh in": an
+  opinion, or for two or more opinions or outside reviewers (not reviewers for a
+  pull request). DO NOT USE for a bare "POV", "your POV", "your take", "opinion", "thoughts", or "weigh in": an
   unqualified POV request means the current agent's own analysis, and reaching for an
   external model instead delivers the wrong thing. When in doubt, answer in your own
   voice and offer the cross-lineage pass as a follow-up. Also not a substitute for
@@ -18,7 +18,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
 ## Workflow
 
-0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion, or for two or more opinions or outside reviewers. An explicit skill invocation without a model uses the defaults in step 1. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the reviewers step 1 selects, on the hosts OpenRouter picks for them.
+0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion, or for two or more opinions or outside reviewers (not reviewers for a pull request). An explicit skill invocation without a model uses the defaults in step 1. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the reviewers step 1 selects, on the hosts OpenRouter picks for them.
 1. Choose the reviewers. When the user names a **model class** — `astra`, `sol`, `terra`, `opus`, `sonnet`, `fable`, `gemini`, `grok` — pass it straight through as `--model-class <name>` and omit `--lineage`; the nickname resolves to an exact slug and implies its lineage. `/request-pov sol` needs no translation.
 
    `opus` resolves to `~anthropic/claude-opus-latest` and `fable` to
@@ -31,7 +31,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    `astra` and `gemini` are already pinned, to `openai/gpt-6.3-astra` and
    `google/gemini-4-carbon`; a newer release of either needs an edit here.
 
-   Pass `--caller-lineage <your own lineage>` on every call. The helper refuses a target in the same lineage, which is the one thing that would silently turn a cross-lineage review into a self-review. Use `--allow-same-lineage` only when a same-family second opinion is what the user actually asked for, and never describe that result as cross-lineage.
+   Pass `--caller-lineage <your own lineage>` on every call, unless your lineage is unknown. The helper refuses a target in the same lineage, which is the one thing that would silently turn a cross-lineage review into a self-review. Use `--allow-same-lineage` only when a same-family second opinion is what the user actually asked for, and never describe that result as cross-lineage.
 
    Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class` with `gemini`, `astra`, `opus`, or `grok`. Naming a model or vendor from your own lineage counts as asking for a same-family opinion: pass `--allow-same-lineage`, and say that result is not cross-lineage.
 
