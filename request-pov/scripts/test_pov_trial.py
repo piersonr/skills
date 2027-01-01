@@ -78,6 +78,7 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(2, status)
         status, _stdout, _stderr = self.add(a="some-client/asked-about-refunds")
         self.assertEqual(2, status, "only a supported vendor's models are accepted")
+        self.assertEqual(2, self.add(unique_a="100")[0], "what add accepts must also load")
         self.assertFalse(self.path.exists())
 
     def test_a_requested_alias_is_accepted_when_no_model_was_returned(self) -> None:
@@ -127,7 +128,8 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(("b", 5), (question["better"], question["false_a"]))
 
     def test_summary_says_how_often_the_user_and_the_agent_differed(self) -> None:
-        agreed, overruled, revised, _unruled = (self.add_id() for _ in range(4))
+        agreed, overruled, revised, counted = (self.add_id() for _ in range(4))
+        self.run_trial("revise", counted, "--by-user", "--false-a", "3")
         self.run_trial("revise", agreed, "--by-user", "--better", "a")
         self.run_trial("revise", overruled, "--by-user", "--better", "b")
         self.run_trial("revise", revised, "--better", "tie")
@@ -149,6 +151,30 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(
             ("b", 4, 7), (question["better"], question["false_a"], question["unique_b"])
         )
+
+    def test_a_revision_that_loses_to_an_archive_is_reported(self) -> None:
+        real_load = pov_trial.load
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                entry_id = self.add_id()
+                calls = []
+
+                def load_then_archive() -> object:
+                    result = real_load()
+                    if not calls:
+                        calls.append(1)
+                        self.path.rename(self.folder / f"trial-{restarted}.jsonl")
+                        if restarted:
+                            self.add_id()
+                    return result
+
+                with mock.patch.object(pov_trial, "load", side_effect=load_then_archive):
+                    status, stdout, stderr = self.run_trial(
+                        "revise", entry_id, "--by-user", "--better", "b"
+                    )
+                self.assertEqual((2, ""), (status, stdout))
+                self.assertIn("archived before", stderr)
+                self.assertEqual(restarted, self.path.exists())
 
     def test_simultaneous_sessions_lose_nothing(self) -> None:
         script = str(Path(pov_trial.__file__).resolve())
@@ -213,12 +239,14 @@ class TrialTests(unittest.TestCase):
             "[" * 100_000,
             json.dumps(good),
             json.dumps({"id": "x"}),
-            json.dumps({"id": "x", "by": "agent", "better": "a"}),
+            json.dumps({"id": "x", "by": "agent", "ts": "", "better": "a"}),
+            json.dumps({"id": good["id"], "by": "agent", "ts": "", "better": "b", "note": "x"}),
             *(
                 json.dumps({**good, "id": "y", **change})
                 for change in (
                     {"unique_a": True}, {"unique_a": -1}, {"unique_a": 100},
-                    {"better": ["a"]}, {"by": "someone"}, {"caller": "someone"},
+                    {"better": ["a"]}, {"by": "someone"}, {"caller": "someone"}, {"caller": ["openai"]}, {"caller": {}},
+                    {"b": "some-client/asked-about-refunds"},
                     {"a": "some-client/asked-about-refunds"}, {"a": good["b"]},
                     {"note": "the client asked about refunds"},
                 )

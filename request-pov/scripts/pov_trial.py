@@ -31,6 +31,7 @@ REVIEW_AT = 50
 TYPES = ("engineering", "ux", "product", "tooling")
 BETTER = ("a", "b", "tie", "neither")
 CHANGED = ("a", "b", "both", "neither")
+CALLERS = (*sorted(DEFAULT_MODELS), "unknown")
 COUNTS = ("unique_a", "unique_b", "false_a", "false_b")
 VERDICT_FIELDS = ("type", "better", *COUNTS, "changed")
 ADD_FIELDS = {"id", "ts", "by", "caller", "a", "b", *VERDICT_FIELDS}
@@ -86,7 +87,7 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
         usable = (
             set(line) == ADD_FIELDS
             and key not in questions
-            and line["caller"] in DEFAULT_MODELS
+            and line["caller"] in CALLERS
             and is_slug(line["a"])
             and is_slug(line["b"])
             and line["a"] != line["b"]
@@ -95,7 +96,7 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
             questions[key] = {**line, "ruled": set(), "agent_better": line["better"]}
         return usable
     question = questions.get(key)
-    if question is None:
+    if question is None or set(line) != {"id", "ts", "by", *changes}:
         return False
     for name, value in changes.items():
         if line["by"] == "user":
@@ -126,15 +127,18 @@ def load() -> tuple[dict[str, dict[str, Any]], int]:
     return questions, skipped
 
 
-def append(record: dict[str, Any]) -> None:
+def append(record: dict[str, Any], *, create: bool) -> None:
     """Append one line. A single O_APPEND write keeps concurrent sessions from mixing.
 
     The newline goes first so that a line cut short by a crash cannot swallow this one.
     """
     path = trial_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_APPEND
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags |= os.O_CREAT
     line = "\n" + json.dumps(record, sort_keys=True)
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    handle = os.open(path, flags, 0o600)
     try:
         os.write(handle, line.encode("utf-8"))
     finally:
@@ -149,7 +153,7 @@ def progress_line(count: int) -> str:
     if count >= REVIEW_AT:
         return (
             f"Trial review due: {count} questions logged (target {REVIEW_AT}). "
-            "Run `pov_trial.py summary` and decide which reviewers to keep."
+            "Run the `summary` command and decide which reviewers to keep."
         )
     return f"Trial: {count} of {REVIEW_AT} questions logged."
 
@@ -166,7 +170,7 @@ def command_add(args: argparse.Namespace) -> None:
         "b": args.b,
         **{name: getattr(args, name) for name in VERDICT_FIELDS},
     }
-    append(record)
+    append(record, create=True)
     print(f"Logged {record['id']}.")
     print(progress_line(len(load()[0])))
 
@@ -187,7 +191,15 @@ def command_revise(args: argparse.Namespace) -> None:
         raise TrialError(
             f"the user already settled {', '.join(settled)}; only --by-user can change that"
         )
-    append({"id": args.id, "ts": now(), "by": "user" if args.by_user else "agent", **changes})
+    author = "user" if args.by_user else "agent"
+    # Another session may archive the log between the read above and this write.
+    try:
+        append({"id": args.id, "ts": now(), "by": author, **changes}, create=False)
+        saved = args.id in load()[0]
+    except FileNotFoundError:
+        saved = False
+    if not saved:
+        raise TrialError("the log was archived before this could be saved; nothing was revised")
     print(f"Revised {args.id}.")
 
 
@@ -261,7 +273,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
 
     add = commands.add_parser("add", help="log one question that two reviewers answered")
-    add.add_argument("--caller", choices=sorted(DEFAULT_MODELS), required=True)
+    add.add_argument("--caller", choices=CALLERS, required=True)
     add.add_argument("--a", type=model_slug, required=True, help="resolved model of one reviewer")
     add.add_argument("--b", type=model_slug, required=True, help="resolved model of the other")
     verdict_options(add, required=True)

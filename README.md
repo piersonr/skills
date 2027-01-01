@@ -79,7 +79,7 @@ class directly — `opus`, `sonnet`, `fable`, `astra`, `sol`, `terra`, `gemini`,
 Use request-pov to ask sol to challenge this migration plan.
 ```
 
-The helper's `--model` option accepts any slug, and `POV_ANTHROPIC_MODEL`,
+The helper's `--model` option takes an exact slug, and `POV_ANTHROPIC_MODEL`,
 `POV_OPENAI_MODEL`, `POV_GOOGLE_MODEL`, and `POV_XAI_MODEL` change what its
 `--lineage` option picks. They do not change the skill's two default reviewers,
 which are fixed model classes. The helper refuses a target in the same lineage as

@@ -33,18 +33,18 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    Pass `--caller-lineage <your own lineage>` on every call. The helper refuses a target in the same lineage, which is the one thing that would silently turn a cross-lineage review into a self-review. Use `--allow-same-lineage` only when a same-family second opinion is what the user actually asked for, and never describe that result as cross-lineage.
 
-   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class gemini`, `--model-class astra`, or `--model-class opus`, or `--lineage xai` for Grok.
+   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class` with `gemini`, `astra`, `opus`, or `grok`.
 
-   **Otherwise ask two reviewers.** "A second opinion" names no number, so it means two. Take the first two of `gemini`, `astra`, `opus` whose lineage is not yours, not already chosen, and not ruled out. If the user names one reviewer and wants another, fill the other place the same way.
+   **Otherwise ask two reviewers.** "A second opinion", "an outside opinion", and "a cross-lineage POV" name no number, so they mean two. Take the first two of `gemini`, `astra`, `opus` whose lineage is not yours, not already chosen, and not ruled out. If the user names one reviewer and wants another, fill the other place the same way.
    - Claude / Anthropic-hosted agent: Gemini and Astra.
    - Codex / OpenAI-hosted agent: Gemini and Opus.
-   - Unknown host lineage: ask the user which reviewers they want.
+   - Unknown host lineage: ask the user which reviewers they want, even for one.
 
    **Ask one reviewer** when the user names a single model or vendor and no other, asks for one, or only one qualifies. If they ask for one without naming it, use Astra from Claude or Opus from Codex; otherwise, or if that is ruled out, the first that qualifies from the list above.
 
    **Two from one vendor**, when the user asks for that: its default and another class from it. Say they share a lineage.
 
-   If fewer qualify than the user asked for, say so before sending and offer Grok. Never add a company to make up the number.
+   If fewer qualify than the user asked for, say so and send to those that qualify without waiting. Offer Grok unless it is ruled out or already used. Never add a company to make up the number.
 
    Send both the identical packet, as two separate calls in parallel, and wait for both. Start each in the harness's background mode; foreground commands sent together can still run one after the other. If a reviewer is added once the first call has been attempted, whatever its outcome, send the original packet to the added reviewer only. Only the retry rules below may repeat a call. If one still fails, report the other and say which failed.
 
@@ -75,7 +75,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    ```bash
    python3 <skill-dir>/scripts/request_pov.py \
-     --lineage anthropic \
+     --model-class opus \
      --caller-lineage openai \
      --prompt "Challenge this implementation plan: ..."
    ```
@@ -92,7 +92,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    ```bash
    python3 <skill-dir>/scripts/request_pov.py \
-     --lineage openai \
+     --model-class astra \
      --caller-lineage anthropic \
      --prompt-file /absolute/path/to/question.txt \
      --context-file /absolute/path/to/relevant-diff.patch
@@ -160,7 +160,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    - its strongest useful point;
    - whether it changed the position you recorded in step 2, and why;
    - each disagreement that matters: what would have to be true for each side, and what evidence you checked;
-   - your final recommendation, and the condition that would reverse it.
+   - the condition that would reverse your recommendation.
 
    When both reviewers replied, add one line: **Better reviewer for this question:** the model, or a tie or neither, why, and the log id, so the user can overrule it. When the log says a trial review is due, tell the user.
 
@@ -195,7 +195,7 @@ The helper:
   not `--model-class`, so a project's `.env` cannot redirect the step 1 defaults;
 - rejects overrides that explicitly name the other supported lineage; custom provider
   aliases remain compatible but cannot be lineage-verified locally;
-- resolves a plain `Grok` request with `--lineage xai`; never guesses `grok-latest` or
+- resolves a plain `Grok` request with `--model-class grok`; never guesses `grok-latest` or
   silently retry an older Grok generation after a model error;
 - requests providers that deny data collection by default;
 - blocks likely secrets and context over 200 KiB unless the caller explicitly overrides
