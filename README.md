@@ -65,7 +65,7 @@ Anthropic challenge about this approach?”
 
 Without a specified model, the skill asks one reviewer: Astra when called from
 Claude / an Anthropic agent, or the latest Opus when called from Codex / an OpenAI
-agent. Your agent names the model before it sends.
+agent. Your agent names the model and its maker before it sends.
 
 Gemini is pinned to `google/gemini-4-carbon` and Astra to `openai/gpt-6.3-astra`.
 Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest` alias.

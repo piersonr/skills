@@ -4,7 +4,7 @@ description: >-
   Request an independent second opinion from a model in another AI lineage through
   OpenRouter. Requires an explicit skill invocation or external signal — the user
   names another model, lineage, vendor, or asks for a second/outside/independent
-  opinion. DO NOT USE for a
+  opinion, or for two or more opinions or outside reviewers. DO NOT USE for a
   bare "POV", "your POV", "your take", "opinion", "thoughts", or "weigh in": an
   unqualified POV request means the current agent's own analysis, and reaching for an
   external model instead delivers the wrong thing. When in doubt, answer in your own
@@ -18,7 +18,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
 ## Workflow
 
-0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion. An explicit skill invocation without a model uses the defaults in step 1. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the reviewers step 1 selects, on the hosts OpenRouter picks for them.
+0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion, or for two or more opinions or outside reviewers. An explicit skill invocation without a model uses the defaults in step 1. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the reviewers step 1 selects, on the hosts OpenRouter picks for them.
 1. Choose the reviewers. When the user names a **model class** — `astra`, `sol`, `terra`, `opus`, `sonnet`, `fable`, `gemini`, `grok` — pass it straight through as `--model-class <name>` and omit `--lineage`; the nickname resolves to an exact slug and implies its lineage. `/request-pov sol` needs no translation.
 
    `opus` resolves to `~anthropic/claude-opus-latest` and `fable` to
@@ -33,7 +33,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    Pass `--caller-lineage <your own lineage>` on every call. The helper refuses a target in the same lineage, which is the one thing that would silently turn a cross-lineage review into a self-review. Use `--allow-same-lineage` only when a same-family second opinion is what the user actually asked for, and never describe that result as cross-lineage.
 
-   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class` with `gemini`, `astra`, `opus`, or `grok`.
+   Models, vendors, and the number of reviewers the user names or rules out always win. If no supported model fits what they named, say so before sending and do not substitute. For a vendor named without a model, use `--model-class` with `gemini`, `astra`, `opus`, or `grok`. Naming a model or vendor from your own lineage counts as asking for a same-family opinion: pass `--allow-same-lineage`, and say that result is not cross-lineage.
 
    Ruling out a vendor rules out its models, not its hosting. OpenRouter picks the company that runs each model, and the helper cannot exclude one; Opus usually runs on Amazon's cloud. If the user wants a company to receive nothing at all, tell them this before sending and let them decide.
 
@@ -41,13 +41,13 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    - Claude / Anthropic-hosted agent: Astra.
    - Codex / OpenAI-hosted agent: Opus.
    - Any other known host, or if that one is ruled out: the first that qualifies from the list below.
-   - Unknown host lineage: ask the user which reviewer they want.
+   - Unknown host lineage, for any number: ask the user which reviewers they want, and omit `--caller-lineage`.
 
-   **Ask two or more** only when the user asks for that many, names that many, or wants another one besides the one they named. Fill each place they leave open with the first of `astra`, `gemini`, `opus` whose lineage is not yours, not already chosen, and not ruled out. For two with none named, that is Astra and Gemini from Claude, and Gemini and Opus from Codex, because Astra shares Codex's lineage.
+   **Ask two or more** only when the user asks for that many, names that many, or wants another one besides any already named or asked. Fill each place they leave open with the first of `astra`, `gemini`, `opus` whose lineage is not yours, not already chosen, and not ruled out. For two with none named, that is Astra and Gemini from Claude, and Gemini and Opus from Codex, because Astra shares Codex's lineage.
 
    **Two from one vendor**, when the user asks for that: its default and another class from it. Say they share a lineage.
 
-   If fewer qualify than the user asked for, say so and send to those that qualify without waiting. Offer Grok unless it is ruled out or already used. Never add a company to make up the number.
+   If fewer qualify than the user asked for, say so and send to those that qualify without waiting. Offer Grok unless it is ruled out, already used, or from your own lineage. Never add a company to make up the number.
 
    With more than one reviewer, send each the identical packet, as separate calls in parallel, and wait for all of them. Start each in the harness's background mode; foreground commands sent together can still run one after the other. If a reviewer is added once the first call has been attempted, whatever its outcome, send the original packet to the added reviewer only. Only the retry rules below may repeat a call. If one still fails, report the others and say which failed.
 
@@ -245,6 +245,7 @@ python3 - <<'EOF'
 import json, pathlib, statistics
 path = pathlib.Path.home() / ".config/request-pov/history.jsonl"
 rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+rows = [row for row in rows if row["requested_lineage"] != "google"]  # Gemini has its own deadline.
 for effort in sorted({row["reasoning_effort"] for row in rows}):
     seen = sorted(
         row["elapsed_seconds"]
