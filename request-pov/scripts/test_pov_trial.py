@@ -134,16 +134,67 @@ class TrialTests(unittest.TestCase):
         entry_id = self.add_id()
         status, stdout, stderr = self.run_trial(
             "revise", entry_id, "--reviewer", GROK, "3", "0", "--reviewer", GEMINI, "1", "-",
-            "--better", GROK,
+            "--better", GROK, "--changed", "none",
         )
         self.assertEqual(0, status, stderr)
         self.assertIn(f"{GROK}: points only it raised 3, false claims 0", stdout)
+        self.assertNotIn("ask them again", stdout)
         self.assertEqual(
             {GEMINI: [1, 0], ASTRA: [1, 1], GROK: [3, 0]}, self.question(entry_id)["scores"]
         )
         summary = self.run_trial("summary")[1]
         self.assertIn("Trial: 1 of 50 questions", summary)
         self.assertIn(f"{GEMINI} vs {ASTRA} vs {GROK}: 1 question(s)", summary)
+
+    def test_a_reviewer_cannot_join_without_a_new_verdict(self) -> None:
+        entry_id = self.add_id()
+        joins = ("revise", entry_id, "--reviewer", GROK, "3", "0")
+        for extra in ((), ("--better", GROK), ("--changed", GROK)):
+            with self.subTest(extra=extra):
+                status, _stdout, stderr = self.run_trial(*joins, *extra)
+                self.assertEqual(2, status)
+                self.assertIn("a new reviewer needs a new verdict", stderr)
+        self.assertEqual(1, len(self.lines()))
+
+    def test_a_reviewer_who_joins_reopens_what_the_user_settled_by_comparing(self) -> None:
+        entry_id = self.add_id()
+        self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA, "--changed", ASTRA,
+                       "--type", "ux", "--reviewer", GEMINI, "2", "4")
+        joins = ("revise", entry_id, "--reviewer", GROK, "3", "0", "--better", GROK,
+                 "--changed", GROK)
+        for extra, kept in (
+            (("--type", "tooling"), "type"), (("--reviewer", GEMINI, "-", "0"), f"{GEMINI} false"),
+        ):
+            status, _stdout, stderr = self.run_trial(*joins, *extra)
+            self.assertEqual(2, status)
+            self.assertIn(f"already settled {kept};", stderr)
+        status, stdout, stderr = self.run_trial(*joins, "--reviewer", GEMINI, "1", "-")
+        self.assertEqual(0, status, stderr)
+        self.assertIn("ask them again", stdout)
+        question = self.question(entry_id)
+        self.assertEqual(
+            ("ux", [GROK], [GROK], [1, 4]),
+            (question["type"], question["better"], question["changed"], question["scores"][GEMINI]),
+        )
+        self.assertIn("1 question(s), 0 ruled by the user", self.run_trial("summary")[1])
+        self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)
+        self.assertIn(
+            "1 question(s), 1 ruled by the user, 1 of those against the agent",
+            self.run_trial("summary")[1],
+        )
+
+    def test_the_user_can_rule_before_the_agent_judges_a_new_reviewer(self) -> None:
+        entry_id = self.add_id()
+        status, stdout, stderr = self.run_trial(
+            "revise", entry_id, "--by-user", "--reviewer", GROK, "3", "0", "--better", GROK,
+            "--changed", "none",
+        )
+        self.assertEqual(0, status, stderr)
+        self.assertNotIn("ask them again", stdout)
+        self.assertIn(
+            "1 question(s), 1 ruled by the user, 0 of those against the agent",
+            self.run_trial("summary")[1],
+        )
 
     def test_three_reviewers_are_scored_together(self) -> None:
         rows = ((GEMINI, "2", "0"), (ASTRA, "1", "1"), (GROK, "0", "3"))
@@ -271,6 +322,24 @@ class TrialTests(unittest.TestCase):
                 self.assertIn("archived at the same moment", stderr)
                 self.assertEqual(restarted, self.path.exists())
 
+    def test_a_new_entry_that_loses_to_an_archive_is_reported(self) -> None:
+        real_write = os.write
+
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.add_id()
+
+                def archive_then_write(handle: int, data: bytes) -> int:
+                    self.path.rename(self.folder / f"trial-{restarted}.jsonl")
+                    if restarted:
+                        self.path.write_text("")
+                    return real_write(handle, data)
+
+                with mock.patch.object(pov_trial.os, "write", archive_then_write):
+                    status, stdout, stderr = self.add()
+                self.assertEqual((2, ""), (status, stdout))
+                self.assertIn("archived at the same moment", stderr)
+
     def test_an_entry_cut_short_is_not_reported_as_saved(self) -> None:
         entry_id = self.add_id()
         real_write = os.write
@@ -356,6 +425,7 @@ class TrialTests(unittest.TestCase):
                 json.dumps({"id": good["id"], "by": "agent", "ts": good["ts"], **change})
                 for change in (
                     {}, {"better": [OPUS]}, {"scores": {OPUS: [1, None]}}, {"scores": []},
+                    {"scores": {OPUS: [1, 0]}}, {"scores": {OPUS: [1, 0]}, "better": [OPUS]},
                     {"better": [GEMINI], "ts": "the client asked"}, {"better": [GEMINI], "ts": 1},
                     {"better": [GEMINI], "ts": f"{good['ts']} the client asked"},
                     {"better": [GEMINI], "note": "the client asked about refunds"},

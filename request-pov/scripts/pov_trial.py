@@ -139,11 +139,15 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
         or changes.get("type", TYPES[0]) not in TYPES
         or not are_models(changes.get("better", []), known)
         or not are_models(changes.get("changed", []), known)
+        or (known != {*asked} and not {"better", "changed"} <= set(changes))
     ):
         return False
     if first:
         questions[key] = {**line, "settled": set(), "agent_better": line["better"]}
         return True
+    if known != {*asked}:
+        question["settled"] = still_settled(question, known)
+        question["agent_better"] = None  # Nobody has judged this line-up yet.
     for part, value in parts_of(changes).items():
         if line["by"] == "user":
             question["settled"].add(part)
@@ -157,6 +161,13 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
         else:
             question[part] = value
     return True
+
+
+def still_settled(question: dict[str, Any], scores: Iterable[str]) -> set[str]:
+    """A new reviewer reopens everything that was judged by comparing the earlier ones."""
+    if {*scores} <= {*question["scores"]}:
+        return question["settled"]
+    return {part for part in question["settled"] if part == "type" or part.endswith(" false")}
 
 
 def parts_of(changes: dict[str, Any]) -> dict[str, Any]:
@@ -207,6 +218,18 @@ def append(record: dict[str, Any], *, create: bool) -> None:
         raise TrialError("the entry was cut short, so it was not saved; is the disk full?")
 
 
+def save(record: dict[str, Any], *, create: bool) -> dict[str, dict[str, Any]]:
+    """Append one line, then read the log back. Another session may archive it in between."""
+    try:
+        append(record, create=create)
+        questions = load()[0]
+    except FileNotFoundError:
+        questions = {}
+    if record["id"] not in questions:
+        raise TrialError("the log was archived at the same moment; this may not have been saved")
+    return questions
+
+
 def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -241,6 +264,8 @@ def verdict(args: argparse.Namespace, asked: Iterable[str] = ()) -> dict[str, An
     unknown = named - {*asked, *found.get("scores", {})}
     if unknown:
         raise TrialError(f"not asked on this question: {', '.join(sorted(unknown))}")
+    if {*found.get("scores", {})} - {*asked} and not {"better", "changed"} <= {*found}:
+        raise TrialError("a new reviewer needs a new verdict; give --better and --changed too")
     return found
 
 
@@ -250,9 +275,9 @@ def command_add(args: argparse.Namespace) -> None:
         raise TrialError("give --reviewer at least twice; one reviewer leaves nothing to compare")
     entry_id = secrets.token_hex(4)
     first = {"id": entry_id, "ts": now(), "by": "agent", "caller": args.caller}
-    append({**first, **found}, create=True)
+    questions = save({**first, **found}, create=True)
     print(f"Logged {entry_id}.")
-    print(progress_line(len(load()[0])))
+    print(progress_line(len(questions)))
 
 
 def command_revise(args: argparse.Namespace) -> None:
@@ -262,23 +287,18 @@ def command_revise(args: argparse.Namespace) -> None:
     found = verdict(args, current["scores"])
     if not parts_of(found):
         raise TrialError("nothing to revise; pass at least one verdict option")
-    settled = sorted(current["settled"] & set(parts_of(found)))
+    settled = sorted(still_settled(current, found.get("scores", {})) & set(parts_of(found)))
     if settled and not args.by_user:
         raise TrialError(
             f"the user already settled {', '.join(settled)}; only --by-user can change that"
         )
     author = "user" if args.by_user else "agent"
-    # Another session may archive the log between the read above and this write.
-    try:
-        append({"id": args.id, "ts": now(), "by": author, **found}, create=False)
-        revised = load()[0].get(args.id)
-    except FileNotFoundError:
-        revised = None
-    if revised is None:
-        raise TrialError("the log was archived at the same moment; this may not have been saved")
+    revised = save({"id": args.id, "ts": now(), "by": author, **found}, create=False)[args.id]
     print(f"Revised {args.id}. Most useful: {' and '.join(revised['better']) or NONE}.")
     for model, (unique, false) in sorted(revised["scores"].items()):
         print(f"  {model}: points only it raised {unique}, false claims {false}")
+    if "better" in current["settled"] - revised["settled"]:
+        print("The user's choice was made without the new reviewer, so ask them again.")
 
 
 def tally(records: list[dict[str, Any]], model: str) -> str:
@@ -305,7 +325,11 @@ def command_summary(_args: argparse.Namespace) -> None:
     # look better than one that faced stronger partners.
     for models, records in sorted(lineups.items(), key=lambda item: -len(item[1])):
         ruled = [record for record in records if "better" in record["settled"]]
-        differed = sum(set(record["better"]) != set(record["agent_better"]) for record in ruled)
+        differed = sum(
+            record["agent_better"] is not None
+            and set(record["better"]) != set(record["agent_better"])
+            for record in ruled
+        )
         print(
             f"\n{' vs '.join(models)}: {len(records)} question(s), "
             f"{len(ruled)} ruled by the user, {differed} of those against the agent"
