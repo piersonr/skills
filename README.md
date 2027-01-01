@@ -63,39 +63,46 @@ Use /request-pov to ask an OpenAI model for a second opinion on this architectur
 You can also ask naturally: “Get a cross-lineage POV on this diff” or “What would
 Anthropic challenge about this approach?”
 
-Without a specified model, the skill defaults to the latest Opus when called from
-Codex / an OpenAI agent and Astra 6.3 when called from Claude / an Anthropic
-agent. Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest`
-alias; Astra is pinned to `openai/gpt-6.3-astra`. xAI is supported as a third
-lineage. You can also name a model class directly — `opus`, `sonnet`, `fable`,
-`astra`, `sol`, `terra`, or `grok` — and the helper resolves the nickname to a current slug and its
-lineage:
+Without a specified model, the skill asks one reviewer: Astra when called from
+Claude / an Anthropic agent, or the latest Opus when called from Codex / an OpenAI
+agent. Your agent names the model and its maker before it sends.
+
+Gemini is pinned to `google/gemini-4-carbon` and Astra to `openai/gpt-6.3-astra`.
+Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest` alias.
+xAI is supported as a fourth lineage when you name it. You can also name a model
+class directly — `opus`, `sonnet`, `fable`, `astra`, `sol`, `terra`, `gemini`, or
+`grok` — and the helper resolves the nickname to a current slug and its lineage:
 
 ```text
 Use request-pov to ask sol to challenge this migration plan.
 ```
 
-Model slugs can be changed with `POV_ANTHROPIC_MODEL`, `POV_OPENAI_MODEL`,
-`POV_XAI_MODEL`, or the helper's `--model` option. The helper refuses a target in
-the same lineage as the calling agent unless you explicitly allow it, so a
-cross-lineage request cannot quietly become a self-review.
+The helper's `--model` option takes an exact slug, and `POV_ANTHROPIC_MODEL`,
+`POV_OPENAI_MODEL`, `POV_GOOGLE_MODEL`, and `POV_XAI_MODEL` change what its
+`--lineage` option picks. They do not change the skill's default reviewers,
+which are fixed model classes. The helper refuses a target in the same lineage as
+the calling agent unless you explicitly allow it, so a cross-lineage request cannot
+quietly become a self-review.
 
 Your agent states its own position before it asks, so you can see whether the
 outside reply changed it. For an open decision, it leaves its preference out of
-the question. To send the same question to two vendors, ask for two outside
-opinions:
+the question.
+
+To send the same question to two vendors, ask for two outside opinions:
 
 ```text
 Use request-pov to get two outside opinions on these three options.
 ```
 
-The second reviewer defaults to Grok, or to Opus or Astra if Grok is the first.
-Each reviewer is a separate paid request.
+From Claude that asks Astra and Gemini. From Codex it asks Gemini and Opus, because
+Astra comes from the same lineage as Codex. Each reviewer is a separate paid request.
 
 ## What leaves your machine
 
 The question and any context files you deliberately include are sent to
-OpenRouter and the selected model provider. The skill:
+OpenRouter and to the company it picks to run each selected model. That is not always
+the company that made the model: Opus usually runs on Amazon's cloud. Ruling out a
+vendor rules out its models, not its hosting. The skill:
 
 - does not give the outside model access to your workspace;
 - blocks common credential patterns and credential-like files;

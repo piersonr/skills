@@ -116,7 +116,8 @@ class PovFixture(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        def fake_call(_key: str, _payload: dict[str, object], _timeout: float) -> object:
+        def fake_call(_key: str, _payload: dict[str, object], timeout: float) -> object:
+            self.sent_timeout = timeout
             if delay:
                 time.sleep(delay)
             if isinstance(response, BaseException):
@@ -655,6 +656,23 @@ class RequestPovTests(PovFixture):
         self.assertGreaterEqual(budgets["xhigh"], budgets["high"])
         self.assertGreaterEqual(budgets["max"], budgets["high"])
 
+    def test_gemini_gets_room_to_reason_and_time_to_use_it(self) -> None:
+        for target in (["--model-class", "gemini"], ["--lineage", "google"]):
+            for extra, budget, timeout in (
+                ([], 16000, 300.0),
+                (["--reasoning-effort", "high"], 24000, 300.0),
+                (["--max-completion-tokens", "900", "--timeout", "45"], 900, 45.0),
+            ):
+                with self.subTest(target=target, extra=extra):
+                    args = request_pov.parse_args([*target, "--prompt", "x", *extra])
+                    self.assertEqual((budget, timeout), (args.max_completion_tokens, args.timeout))
+        for name in ("astra", "opus", "grok"):
+            args = request_pov.parse_args(["--model-class", name, "--prompt", "x"])
+            self.assertEqual((6000, 120.0), (args.max_completion_tokens, args.timeout))
+        for name, timeout in (("gemini", 300.0), ("astra", 120.0)):
+            self.invoke(["--model-class", name, "--prompt", "Review this harmless plan"])
+            self.assertEqual(timeout, self.sent_timeout)
+
     def test_explicit_budget_still_wins_over_the_effort_default(self) -> None:
         args = request_pov.parse_args(
             [
@@ -830,10 +848,12 @@ class RequestPovTests(PovFixture):
         self.assertEqual(0, status)
         self.assertEqual("~anthropic/claude-opus-latest", result["requested_model"])
 
-    def test_unspecified_models_default_to_latest_opus_and_astra(self) -> None:
+    def test_unspecified_models_use_each_lineage_default(self) -> None:
         for caller, target, expected in (
             ("openai", "anthropic", "~anthropic/claude-opus-latest"),
+            ("openai", "google", "google/gemini-4-carbon"),
             ("anthropic", "openai", "openai/gpt-6.3-astra"),
+            ("anthropic", "google", "google/gemini-4-carbon"),
         ):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, {}, clear=True):
                 status, stdout, _ = self.invoke(
@@ -842,6 +862,26 @@ class RequestPovTests(PovFixture):
                 )
                 self.assertEqual(0, status)
                 self.assertEqual(expected, json.loads(stdout)["requested_model"])
+
+    def test_google_lineage_override_class_and_conflicts(self) -> None:
+        base = ["--caller-lineage", "anthropic", "--prompt", "review this", "--dry-run", "--json"]
+        override = {"POV_GOOGLE_MODEL": "~google/gemini-neon-latest"}
+        for extra, environ, field, expected in (
+            (["--model-class", "gemini"], {}, "requested_model", "google/gemini-4-carbon"),
+            (["--lineage", "google"], override, "requested_model", "~google/gemini-neon-latest"),
+            (["--model-class", "gemini", "--lineage", "openai"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+            (["--lineage", "openai", "--model", "google/gemini-4-carbon"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+            (["--lineage", "xai", "--model", "~google/gemini-neon-latest"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+            (["--model-class", "gemini"], override, "requested_model", "google/gemini-4-carbon"),
+            (["--model-class", "gemini", "--caller-lineage", "google"], {},
+             "diagnostic_code", "same_lineage_refused"),
+        ):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, environ, clear=False):
+                _status, stdout, _ = self.invoke([*base, *extra])
+                self.assertEqual(expected, json.loads(stdout)[field])
 
     def test_explicit_model_precedes_latest_default(self) -> None:
         for caller, target, model in (
