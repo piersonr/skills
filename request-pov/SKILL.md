@@ -18,7 +18,7 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
 ## Workflow
 
-0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion. An explicit skill invocation without a model uses the caller-specific defaults below. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the named destination, or to the caller-specific default when no destination is named. When the user asks for two reviewers, it also covers the second-reviewer default in step 1.
+0. Confirm an external model is actually wanted. The request must explicitly invoke `request-pov`, name another model, lineage, or vendor, or ask for a second/outside/independent opinion. An explicit skill invocation without a model uses the caller-specific defaults below. A bare "POV", "your take", or "thoughts?" is a request for your own analysis — answer it yourself and stop here. Invoking this skill authorizes sending an ordinary non-secret evidence packet through OpenRouter to the named destination, or to the step 1 default when no destination is named. When the user asks for two reviewers, it also covers the second-reviewer default in step 1.
 1. Identify the requested reviewer. When the user names a **model class** — `astra`, `sol`, `terra`, `opus`, `sonnet`, `fable`, `grok` — pass it straight through as `--model-class <name>` and omit `--lineage`; the nickname resolves to an exact slug and implies its lineage. `/request-pov sol` needs no translation.
 
    `opus` resolves to `~anthropic/claude-opus-latest` and `fable` to
@@ -40,8 +40,8 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
    - Unknown host lineage: ask the user which lineage they want.
 
    Use one reviewer by default. Use two only when the user asks for two outside opinions, names two reviewers, or asks to add another family. "A second opinion" means one reviewer.
-   - If the user names both, use those; the same-lineage rule above still applies, and say so when the two share a lineage. Otherwise the second must come from a different lineage than both you and the first: use `--lineage xai`, or if the first is Grok, `--model-class opus` or `--model-class astra`, whichever is not your own lineage.
-   - Send both the identical packet, as two separate calls in parallel. If one still fails after the retry rules below, report the other and say which failed.
+   - If the user names both, use those; the same-lineage rule above still applies, and say so when the two share a lineage. Otherwise the second must come from a lineage that is neither yours nor the first reviewer's: use the first that qualifies of `--lineage xai`, `--model-class opus`, `--model-class astra`.
+   - Send both the identical packet, as two separate calls in parallel. If the user adds a reviewer after a reply has arrived or while a call is running, send the original packet to the added reviewer only; never repeat the first call. If one still fails after the retry rules below, report the other and say which failed.
    - When a decision is hard to reverse and only one reviewer was used, mention in the report that a second is available. Do not send to it unasked: it is another paid call and another company receiving the packet.
 2. Commit to your own position, then build the question:
    - **Your position first.** Before drafting the packet, tell the user in two or three lines your answer, your confidence, and what would change your mind. If you have no view yet, say that. Do not rewrite it after reading the reply; report what changed.
