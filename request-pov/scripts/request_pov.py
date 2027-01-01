@@ -80,6 +80,13 @@ MAX_COMPLETION_TOKENS_BY_EFFORT = {
     "xhigh": 32000,
     "max": 32000,
 }
+DEFAULT_TIMEOUT = 120.0
+# Gemini reasons at length even at medium effort. Replaying 50 real questions on
+# 2027-01-01, its replies took a median of about 3000 tokens, and 7 of the 50 first
+# tries spent all 6000 on reasoning and returned nothing, each billed in full. Those took up
+# to 115 seconds, so the larger budget needs a longer deadline to be usable.
+MIN_COMPLETION_TOKENS_BY_LINEAGE = {"google": 16000}
+TIMEOUT_BY_LINEAGE = {"google": 300.0}
 DEFAULT_PROGRESS_INTERVAL = 15.0
 # A local, metadata-only record of how long requests actually take. The completion
 # budget scales with reasoning effort and the timeout does not, and the right values
@@ -751,15 +758,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Completion budget, shared by reasoning and visible output. Defaults by "
-            "reasoning effort (see MAX_COMPLETION_TOKENS_BY_EFFORT)."
+            "reasoning effort, with a higher minimum for Gemini."
         ),
     )
     parser.add_argument(
         "--reasoning-effort",
         choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
         default="medium",
+        help="Default: medium",
     )
-    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            f"Local deadline in seconds (default: {DEFAULT_TIMEOUT:g}, or "
+            f"{TIMEOUT_BY_LINEAGE['google']:g} for Gemini)"
+        ),
+    )
     parser.add_argument("--zdr", action="store_true", help="Require a zero-data-retention endpoint")
     parser.add_argument(
         "--no-history",
@@ -791,8 +807,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Seconds between progress messages (default: {DEFAULT_PROGRESS_INTERVAL:g})",
     )
     args = parser.parse_args(argv)
+    lineage = args.lineage
+    if lineage is None and args.model_class:
+        lineage = MODEL_CLASSES[args.model_class]["lineage"]
     if args.max_completion_tokens is None:
-        args.max_completion_tokens = MAX_COMPLETION_TOKENS_BY_EFFORT[args.reasoning_effort]
+        args.max_completion_tokens = max(
+            MAX_COMPLETION_TOKENS_BY_EFFORT[args.reasoning_effort],
+            MIN_COMPLETION_TOKENS_BY_LINEAGE.get(lineage, 0),
+        )
+    if args.timeout is None:
+        args.timeout = TIMEOUT_BY_LINEAGE.get(lineage, DEFAULT_TIMEOUT)
     return args
 
 

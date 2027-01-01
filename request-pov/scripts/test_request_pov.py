@@ -655,6 +655,20 @@ class RequestPovTests(PovFixture):
         self.assertGreaterEqual(budgets["xhigh"], budgets["high"])
         self.assertGreaterEqual(budgets["max"], budgets["high"])
 
+    def test_gemini_gets_room_to_reason_and_time_to_use_it(self) -> None:
+        for target in (["--model-class", "gemini"], ["--lineage", "google"]):
+            for extra, budget, timeout in (
+                ([], 16000, 300.0),
+                (["--reasoning-effort", "high"], 24000, 300.0),
+                (["--max-completion-tokens", "900", "--timeout", "45"], 900, 45.0),
+            ):
+                with self.subTest(target=target, extra=extra):
+                    args = request_pov.parse_args([*target, "--prompt", "x", *extra])
+                    self.assertEqual((budget, timeout), (args.max_completion_tokens, args.timeout))
+        for name in ("astra", "opus", "grok"):
+            args = request_pov.parse_args(["--model-class", name, "--prompt", "x"])
+            self.assertEqual((6000, 120.0), (args.max_completion_tokens, args.timeout))
+
     def test_explicit_budget_still_wins_over_the_effort_default(self) -> None:
         args = request_pov.parse_args(
             [

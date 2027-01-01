@@ -29,9 +29,13 @@ from request_pov import DEFAULT_MODELS, MODEL_PREFIX_LINEAGES, history_path
 TRIAL_FILENAME = "trial.jsonl"
 REVIEW_AT = 50
 TYPES = ("engineering", "ux", "product", "tooling")
+COUNTS = ("unique", "false")
 VERDICT_FIELDS = ("type", "scores", "better", "changed")
 CALLERS = (*sorted(DEFAULT_MODELS), "unknown")
 NONE = "none"
+KEEP = "-"
+ENTRY_ID = re.compile(r"[0-9a-f]{8}")
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 SLUG = re.compile(r"(~?[a-z0-9-]+)/[a-z0-9][a-z0-9._:-]{0,60}")
 
 
@@ -72,7 +76,8 @@ class Reviewer(argparse.Action):
 
     def __call__(self, parser: Any, namespace: Any, values: Any, option_string: Any = None) -> None:
         try:
-            row = (model_slug(values[0]), small_count(values[1]), small_count(values[2]))
+            counts = [None if value == KEEP else small_count(value) for value in values[1:]]
+            row = (model_slug(values[0]), *counts)
         except argparse.ArgumentTypeError as exc:
             raise argparse.ArgumentError(self, str(exc)) from None
         setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), row])
@@ -82,10 +87,16 @@ def is_count(value: Any) -> bool:
     return type(value) is int and 0 <= value <= 99
 
 
-def are_scores(value: Any) -> bool:
-    """Scores map each model to [points only it raised, claims found false]."""
+def are_scores(value: Any, asked: Iterable[str]) -> bool:
+    """Scores map each model to [points only it raised, claims found false].
+
+    For a model already asked, None leaves that count as it was.
+    """
     return isinstance(value, dict) and all(
-        is_slug(model) and isinstance(pair, list) and len(pair) == 2 and all(map(is_count, pair))
+        is_slug(model)
+        and isinstance(pair, list)
+        and len(pair) == 2
+        and all(is_count(count) or (count is None and model in asked) for count in pair)
         for model, pair in value.items()
     )
 
@@ -103,8 +114,10 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
     """Fold one log line into the questions. Return False when it is not usable."""
     if not isinstance(line, dict) or line.get("by") not in ("agent", "user"):
         return False
-    key = line.get("id")
-    if not isinstance(key, str):
+    key, stamp = line.get("id"), line.get("ts")
+    if not (isinstance(key, str) and ENTRY_ID.fullmatch(key)):
+        return False
+    if not (isinstance(stamp, str) and TIMESTAMP.fullmatch(stamp)):
         return False
     first = "caller" in line
     question = questions.get(key)
@@ -117,11 +130,12 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
     if first and (set(changes) != set(VERDICT_FIELDS) or line["caller"] not in CALLERS):
         return False
     scores = changes.get("scores", {})
-    known = scores if first else question["scores"]
+    asked = {} if first else question["scores"]
+    if not are_scores(scores, asked):
+        return False
+    known = {*asked, *scores}  # A revision may add a reviewer who was asked later.
     if (
-        not are_scores(scores)
-        or (first and len(scores) < 2)
-        or not set(scores) <= set(known)
+        len(known) < 2
         or changes.get("type", TYPES[0]) not in TYPES
         or not are_models(changes.get("better", []), known)
         or not are_models(changes.get("changed", []), known)
@@ -130,21 +144,27 @@ def apply_line(questions: dict[str, dict[str, Any]], line: Any) -> bool:
     if first:
         questions[key] = {**line, "settled": set(), "agent_better": line["better"]}
         return True
-    # Each model's scores settle separately, so correcting one never undoes another.
-    parts = [(name, None, value) for name, value in changes.items() if name != "scores"]
-    parts += [("scores", model, pair) for model, pair in scores.items()]
-    for name, model, value in parts:
+    for part, value in parts_of(changes).items():
         if line["by"] == "user":
-            question["settled"].add(model or name)
-        elif (model or name) in question["settled"]:
+            question["settled"].add(part)
+        elif part in question["settled"]:
             continue  # The user settled this one, whichever line landed last.
-        elif name == "better":
+        elif part == "better":
             question["agent_better"] = value
-        if model:
-            question["scores"][model] = value
+        model, _space, count = part.partition(" ")
+        if count:
+            question["scores"].setdefault(model, [0, 0])[COUNTS.index(count)] = value
         else:
-            question[name] = value
+            question[part] = value
     return True
+
+
+def parts_of(changes: dict[str, Any]) -> dict[str, Any]:
+    """Split a verdict into the parts that settle separately, such as `openai/x false`."""
+    parts = {name: value for name, value in changes.items() if name != "scores"}
+    for model, pair in changes.get("scores", {}).items():
+        parts.update({f"{model} {n}": value for n, value in zip(COUNTS, pair) if value is not None})
+    return parts
 
 
 def load() -> tuple[dict[str, dict[str, Any]], int]:
@@ -200,7 +220,7 @@ def progress_line(count: int) -> str:
     return f"Trial: {count} of {REVIEW_AT} questions logged."
 
 
-def verdict(args: argparse.Namespace, asked: Iterable[str] | None = None) -> dict[str, Any]:
+def verdict(args: argparse.Namespace, asked: Iterable[str] = ()) -> dict[str, Any]:
     """Collect the verdict options given, checked against the models that were asked."""
     found: dict[str, Any] = {}
     if args.type is not None:
@@ -209,13 +229,16 @@ def verdict(args: argparse.Namespace, asked: Iterable[str] | None = None) -> dic
         found["scores"] = {model: [unique, false] for model, unique, false in args.reviewer}
         if len(found["scores"]) < len(args.reviewer):
             raise TrialError("the same model is listed twice")
-    asked = set(found.get("scores", {}) if asked is None else asked)
+        if not are_scores(found["scores"], asked):
+            raise TrialError(f"'{KEEP}' keeps a count already logged; a new reviewer needs both")
     for name in ("better", "changed"):
         models = getattr(args, name)
         if models is not None:
-            found[name] = [] if models == [NONE] else list(dict.fromkeys(models))
-    named = {*found.get("scores", {}), *found.get("better", []), *found.get("changed", [])}
-    unknown = named - asked
+            found[name] = [model for model in dict.fromkeys(models) if model != NONE]
+            if found[name] and NONE in models:
+                raise TrialError(f"'{NONE}' cannot be combined with a model in --{name}")
+    named = {*found.get("better", []), *found.get("changed", [])}
+    unknown = named - {*asked, *found.get("scores", {})}
     if unknown:
         raise TrialError(f"not asked on this question: {', '.join(sorted(unknown))}")
     return found
@@ -237,10 +260,9 @@ def command_revise(args: argparse.Namespace) -> None:
     if current is None:
         raise TrialError(f"no logged question has the id {args.id}")
     found = verdict(args, current["scores"])
-    if not found:
+    if not parts_of(found):
         raise TrialError("nothing to revise; pass at least one verdict option")
-    touched = {*found, *found.get("scores", {})} - {"scores"}
-    settled = sorted(current["settled"] & touched)
+    settled = sorted(current["settled"] & set(parts_of(found)))
     if settled and not args.by_user:
         raise TrialError(
             f"the user already settled {', '.join(settled)}; only --by-user can change that"
@@ -255,6 +277,8 @@ def command_revise(args: argparse.Namespace) -> None:
     if revised is None:
         raise TrialError("the log was archived at the same moment; this may not have been saved")
     print(f"Revised {args.id}. Most useful: {' and '.join(revised['better']) or NONE}.")
+    for model, (unique, false) in sorted(revised["scores"].items()):
+        print(f"  {model}: points only it raised {unique}, false claims {false}")
 
 
 def tally(records: list[dict[str, Any]], model: str) -> str:
@@ -300,9 +324,8 @@ def command_archive(_args: argparse.Namespace) -> None:
     if not path.exists():
         raise TrialError("there is no trial log to archive")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    target = path.with_name(f"trial-{stamp}.jsonl")
-    if target.exists():
-        raise TrialError(f"{target.name} already exists; try again in a second")
+    # The random part keeps two archives in the same second from replacing each other.
+    target = path.with_name(f"trial-{stamp}-{secrets.token_hex(4)}.jsonl")
     path.rename(target)
     print(f"Archived to {target.name}. The next question starts a new count.")
 
@@ -316,14 +339,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         command.add_argument(
             "--reviewer", nargs=3, action=Reviewer, required=required,
             metavar=("MODEL", "UNIQUE", "FALSE"),
-            help="resolved model, valid points only it raised, and claims found false; repeat",
+            help=(
+                "resolved model, valid points only it raised, and claims found false; repeat for "
+                f"each reviewer. When revising, '{KEEP}' keeps a count"
+            ),
         )
         command.add_argument(
-            "--better", nargs="+", type=model_or_none, required=required, metavar="MODEL",
+            "--better", nargs="+", action="extend", type=model_or_none, required=required,
+            metavar="MODEL",
             help=f"the most useful model, several if tied, or '{NONE}'",
         )
         command.add_argument(
-            "--changed", nargs="+", type=model_or_none, required=required, metavar="MODEL",
+            "--changed", nargs="+", action="extend", type=model_or_none, required=required,
+            metavar="MODEL",
             help=f"each model whose reply changed the recommendation, or '{NONE}'",
         )
 

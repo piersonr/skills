@@ -82,6 +82,7 @@ class TrialTests(unittest.TestCase):
         other = (ASTRA, "1", "1")
         for row in (
             ("the client asked", "0", "0"), ("some-client/asked-about-refunds", "0", "0"),
+            (f"{GEMINI} the client asked", "0", "0"), (GEMINI, "0", "-"),
             (GEMINI, "two", "0"), (GEMINI, "0", "-1"), (GEMINI, "100", "0"),
         ):
             with self.subTest(row=row):
@@ -103,13 +104,44 @@ class TrialTests(unittest.TestCase):
     def test_a_verdict_can_only_name_models_that_were_asked(self) -> None:
         self.assertIn(f"not asked on this question: {OPUS}", self.add(better=OPUS)[2])
         self.assertIn(f"not asked on this question: {OPUS}", self.add(changed=OPUS)[2])
-        self.assertEqual(2, self.add(better=f"none {GEMINI}")[0], "none excludes the rest")
+        self.assertIn("cannot be combined", self.add(better=f"none {GEMINI}")[2])
         self.assertFalse(self.path.exists())
         entry_id = self.add_id()
-        for option in (["--better", OPUS], ["--changed", OPUS], ["--reviewer", OPUS, "1", "0"]):
+        for option in (["--better", OPUS], ["--changed", OPUS], ["--reviewer", OPUS, "1", "-"]):
             with self.subTest(option=option):
                 self.assertEqual(2, self.run_trial("revise", entry_id, *option)[0])
         self.assertEqual(1, len(self.lines()))
+
+    def test_a_tie_can_be_given_either_way_and_repeats_count_once(self) -> None:
+        for extra in (["--better", GEMINI, ASTRA], ["--better", GEMINI, "--better", ASTRA],
+                      ["--better", GEMINI, ASTRA, GEMINI]):
+            with self.subTest(extra=extra):
+                entry_id = self.add_id()
+                self.assertEqual(0, self.run_trial("revise", entry_id, *extra)[0])
+                self.assertEqual([GEMINI, ASTRA], self.question(entry_id)["better"])
+
+    def test_every_verdict_option_is_required_for_a_new_entry(self) -> None:
+        full = ["--type", "ux", "--caller", "openai", "--reviewer", GEMINI, "0", "0",
+                "--reviewer", OPUS, "0", "0", "--better", "none", "--changed", "none"]
+        for start, size in ((0, 2), (2, 2), (4, 8), (12, 2), (14, 2)):
+            with self.subTest(missing=full[start]):
+                self.assertEqual(2, self.run_trial("add", *full[:start], *full[start + size:])[0])
+        self.assertFalse(self.path.exists())
+
+    def test_a_reviewer_added_later_joins_the_same_question(self) -> None:
+        entry_id = self.add_id()
+        status, stdout, stderr = self.run_trial(
+            "revise", entry_id, "--reviewer", GROK, "3", "0", "--reviewer", GEMINI, "1", "-",
+            "--better", GROK,
+        )
+        self.assertEqual(0, status, stderr)
+        self.assertIn(f"{GROK}: points only it raised 3, false claims 0", stdout)
+        self.assertEqual(
+            {GEMINI: [1, 0], ASTRA: [1, 1], GROK: [3, 0]}, self.question(entry_id)["scores"]
+        )
+        summary = self.run_trial("summary")[1]
+        self.assertIn("Trial: 1 of 50 questions", summary)
+        self.assertIn(f"{GEMINI} vs {ASTRA} vs {GROK}: 1 question(s)", summary)
 
     def test_three_reviewers_are_scored_together(self) -> None:
         rows = ((GEMINI, "2", "0"), (ASTRA, "1", "1"), (GROK, "0", "3"))
@@ -142,7 +174,7 @@ class TrialTests(unittest.TestCase):
 
     def test_revision_replaces_the_verdict_without_adding_a_question(self) -> None:
         entry_id = self.add_id()
-        status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", GEMINI, "2", "3")
+        status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", GEMINI, "-", "3")
         self.assertEqual(0, status, stderr)
         self.assertEqual(1, len(pov_trial.load()[0]))
         self.assertEqual({GEMINI: [2, 3], ASTRA: [1, 1]}, self.question(entry_id)["scores"])
@@ -159,6 +191,20 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(0, self.run_trial("revise", entry_id, "--by-user", "--better", "none")[0])
         self.assertEqual([], self.question(entry_id)["better"])
 
+    def test_a_late_agent_line_cannot_undo_anything_the_user_settled(self) -> None:
+        entry_id = self.add_id()
+        before = pov_trial.load()
+        self.run_trial("revise", entry_id, "--by-user", "--type", "ux", "--changed", "none",
+                       "--better", ASTRA, "--reviewer", GEMINI, "5", "-")
+        with mock.patch.object(pov_trial, "load", return_value=before):
+            self.run_trial("revise", entry_id, "--type", "tooling", "--changed", ASTRA,
+                           "--better", GEMINI, "--reviewer", GEMINI, "0", "7")
+        question = self.question(entry_id)
+        self.assertEqual(
+            ("ux", [], [ASTRA], [5, 7]),
+            (question["type"], question["changed"], question["better"], question["scores"][GEMINI]),
+        )
+
     def test_an_agent_can_still_correct_a_score_the_user_did_not_settle(self) -> None:
         entry_id = self.add_id()
         self.run_trial(
@@ -168,7 +214,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(0, status, stderr)
         status, _stdout, stderr = self.run_trial("revise", entry_id, "--reviewer", ASTRA, "0", "9")
         self.assertEqual(2, status)
-        self.assertIn(f"already settled {ASTRA}", stderr)
+        self.assertIn(f"already settled {ASTRA} false, {ASTRA} unique", stderr)
         self.assertEqual({GEMINI: [2, 5], ASTRA: [4, 0]}, self.question(entry_id)["scores"])
 
     def test_summary_says_how_often_the_user_and_the_agent_differed(self) -> None:
@@ -176,6 +222,7 @@ class TrialTests(unittest.TestCase):
         tie = self.add_id(better=f"{GEMINI} {ASTRA}")
         self.run_trial("revise", counted, "--by-user", "--reviewer", GEMINI, "2", "3")
         self.run_trial("revise", agreed, "--by-user", "--better", GEMINI)
+        self.run_trial("revise", agreed, "--changed", "none")
         self.run_trial("revise", overruled, "--by-user", "--better", ASTRA)
         self.run_trial("revise", revised, "--better", "none")
         self.run_trial("revise", revised, "--by-user", "--better", "none")
@@ -192,10 +239,11 @@ class TrialTests(unittest.TestCase):
         with mock.patch.object(pov_trial, "load", return_value=before):
             self.run_trial("revise", entry_id, "--by-user", "--better", ASTRA)
             self.run_trial("revise", entry_id, "--better", "none", "--reviewer", GEMINI, "2", "4")
-            self.run_trial("revise", entry_id, "--reviewer", ASTRA, "7", "1")
+            self.run_trial("revise", entry_id, "--reviewer", ASTRA, "7", "-")
+            self.run_trial("revise", entry_id, "--reviewer", ASTRA, "-", "2")
         question = self.question(entry_id)
         self.assertEqual([ASTRA], question["better"])
-        self.assertEqual({GEMINI: [2, 4], ASTRA: [7, 1]}, question["scores"])
+        self.assertEqual({GEMINI: [2, 4], ASTRA: [7, 2]}, question["scores"])
 
     def test_a_revision_that_loses_to_an_archive_is_reported(self) -> None:
         real_load = pov_trial.load
@@ -301,16 +349,17 @@ class TrialTests(unittest.TestCase):
             "[" * 100_000,
             json.dumps(good),
             json.dumps({"id": "x"}),
-            json.dumps({"id": "x", "by": "agent", "ts": "", "better": [GEMINI]}),
+            json.dumps({"id": "0" * 8, "by": "agent", "ts": good["ts"], "better": [GEMINI]}),
             *(
-                json.dumps({"id": good["id"], "by": "agent", "ts": "", **change})
+                json.dumps({"id": good["id"], "by": "agent", "ts": good["ts"], **change})
                 for change in (
-                    {}, {"better": [OPUS]}, {"scores": {OPUS: [1, 0]}}, {"scores": []},
+                    {}, {"better": [OPUS]}, {"scores": {OPUS: [1, None]}}, {"scores": []},
+                    {"better": [GEMINI], "ts": "the client asked"}, {"better": [GEMINI], "ts": 1},
                     {"better": [GEMINI], "note": "the client asked about refunds"},
                 )
             ),
             *(
-                json.dumps({**good, "id": "y", **change})
+                json.dumps({**good, "id": "1" * 8, **change})
                 for change in (
                     {"scores": {GEMINI: [True, 0], ASTRA: [0, 0]}},
                     {"scores": {GEMINI: [-1, 0], ASTRA: [0, 0]}},
@@ -321,10 +370,11 @@ class TrialTests(unittest.TestCase):
                     {"better": GEMINI}, {"better": [[GEMINI]]}, {"better": [GEMINI, GEMINI]},
                     {"better": [OPUS]}, {"changed": {}}, {"type": ["ux"]}, {"by": "someone"},
                     {"caller": "someone"}, {"caller": ["openai"]}, {"caller": {}},
-                    {"note": "the client asked about refunds"},
+                    {"note": "the client asked about refunds"}, {"id": "the client asked"},
+                    {"scores": {GEMINI: [1, None], ASTRA: [0, 0]}},
                 )
             ),
-            json.dumps({**{k: v for k, v in good.items() if k != "changed"}, "id": "z"}),
+            json.dumps({**{k: v for k, v in good.items() if k != "changed"}, "id": "2" * 8}),
         ]
         self.append_raw("\n" + "\n".join(bad))
         status, stdout, _stderr = self.run_trial("summary")
@@ -339,6 +389,15 @@ class TrialTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertEqual([before], [f.read_text() for f in self.folder.glob("trial-*.jsonl")])
         self.assertIn("Trial: 1 of 50", self.add()[1])
+
+    def test_archives_in_the_same_second_keep_both_logs(self) -> None:
+        with mock.patch.object(pov_trial, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = "20270101-000000"
+            for _ in range(2):
+                with mock.patch.object(pov_trial, "now", return_value="2027-01-01T00:00:00Z"):
+                    self.add_id()
+                self.assertEqual(0, self.run_trial("archive")[0])
+        self.assertEqual(2, len(list(self.folder.glob("trial-*.jsonl"))))
 
     def test_empty_summary_and_archive(self) -> None:
         status, stdout, _stderr = self.run_trial("summary")

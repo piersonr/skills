@@ -115,16 +115,17 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    The completion budget is shared by reasoning and visible output, so a high-effort call
    can spend the entire allowance thinking and return nothing. The default now scales with
-   `--reasoning-effort` (6000 through medium, 24000 at high, 32000 above), so you normally
-   do not set it. Override it only to cap spend deliberately — and if you do, do not pair a
+   `--reasoning-effort` (6000 through medium, which is the default effort, 24000 at high,
+   32000 above), and Gemini always gets at least 16000 because it reasons at length even at
+   medium. So you normally do not set it. Override it only to cap spend deliberately — and if you do, do not pair a
    small budget with high effort. If the terminal yields before the process exits,
    continue polling the same process/session. A stderr `still running` heartbeat is
    progress, not completion; never launch a duplicate merely because the initial
    terminal yield window elapsed.
 
    `--timeout` is the helper's local deadline, and unlike the completion budget it does
-   **not** scale with effort: it is 120 seconds at every level, including the levels whose
-   token budget is four to five times larger. Do not read that as a guaranteed failure —
+   **not** scale with effort: it is 120 seconds at every level, or 300 for Gemini, including
+   the levels whose token budget is four to five times larger. Do not read that as a guaranteed failure —
    the budget is a ceiling, not a spend, and a high-effort call that uses a few thousand
    of its 24000 tokens returns comfortably inside 120 seconds. High-effort latency is a
    distribution whose upper tail crosses the default, which is why these calls time out
@@ -155,9 +156,10 @@ Use the bundled `scripts/request_pov.py` helper to consult an external model thr
 
    - `--type` is `engineering`, `ux` (including wording), `product` (including data and advertising), or `tooling` (rules and tools for agents).
    - `--reviewer` takes one reviewer's resolved model, or the requested one if none was returned, then two counts. Repeat it for every reviewer that replied. The first count is valid points that matter to the decision and that only that reviewer raised. The second is claims your check found false, except those caused by a fact your packet left out.
-   - `--better` is the reply that did most to improve your final answer, judged after you check its claims. It is not the one with more points, the one you read first, or the one that agrees with you. Name several models for a tie, or `none` if no reply helped.
+   - `--better` is the reply that did most to improve your final answer, judged after you check its claims. It is not the one with more points, the one you read first, or the one that agrees with you. For a tie, name each model after one `--better`; use `none` if no reply helped.
    - `--changed` names every model whose reply changed the choice itself, not just added to it, or `none`.
-   - If the user gives a verdict, whether or not it matches yours, run `python3 <skill-dir>/scripts/pov_trial.py revise <id> --by-user --better <model>` with their actual choice. If a claim later proves false, revise that reviewer's counts without `--by-user`.
+   - If the user gives a verdict, whether or not it matches yours, run `python3 <skill-dir>/scripts/pov_trial.py revise <id> --by-user --better <model ...|none>` with their actual choice. If a claim later proves false, run `revise <id> --reviewer <model> - <false count>`; `-` keeps the other count.
+   - Log each question once. If a reviewer is added after that, `revise` the same entry with a `--reviewer` line for it, correct the others' unique counts, and decide `--better` and `--changed` again.
    - The log is beside the helper's history file, outside the workspace. Where a sandbox blocks that, request write access for the exact `python3 <skill-dir>/scripts/pov_trial.py` prefix. If logging still fails, say so in the report and move on.
 7. Report. Lead with your final recommendation, then cover each reviewer briefly:
    - the external lineage and resolved model, and the provider that ran it when that is another company;
@@ -185,9 +187,10 @@ The helper:
 - refuses a request whose `--caller-lineage` equals the resolved lineage unless
   `--allow-same-lineage` is passed;
 - scales the default `--max-completion-tokens` with `--reasoning-effort` so a high-effort
-  call is not handed a budget that reasoning alone exhausts;
+  call is not handed a budget that reasoning alone exhausts, with a minimum of 16000 for
+  Gemini;
 - does **not** scale `--timeout` the same way — the local deadline is 120 seconds at every
-  effort level, so high-effort callers must pass one explicitly (see step 4);
+  effort level, or 300 for Gemini, so high-effort callers must pass one explicitly (see step 4);
 - appends one metadata-only line per attempted request to
   `~/.config/request-pov/history.jsonl` (`$XDG_CONFIG_HOME` honored), recording effort,
   configured budget and timeout, elapsed time, finish reason, usage, and the diagnostic
