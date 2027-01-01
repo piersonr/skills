@@ -63,39 +63,47 @@ Use /request-pov to ask an OpenAI model for a second opinion on this architectur
 You can also ask naturally: “Get a cross-lineage POV on this diff” or “What would
 Anthropic challenge about this approach?”
 
-Without a specified model, the skill defaults to the latest Opus when called from
-Codex / an OpenAI agent and Astra 6.3 when called from Claude / an Anthropic
-agent. Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest`
-alias; Astra is pinned to `openai/gpt-6.3-astra`. xAI is supported as a third
-lineage. You can also name a model class directly — `opus`, `sonnet`, `fable`,
-`astra`, `sol`, `terra`, or `grok` — and the helper resolves the nickname to a current slug and its
-lineage:
+Without a specified model, the skill asks two reviewers from different lineages in
+parallel: Gemini and Astra when called from Claude / an Anthropic agent, Gemini and
+the latest Opus when called from Codex / an OpenAI agent. Each is a separate paid
+request, and each company receives the question. Ask for one reviewer, or name a
+model or vendor, to send only one.
+
+Gemini is pinned to `google/gemini-4-carbon` and Astra to `openai/gpt-6.3-astra`.
+Opus follows new releases through OpenRouter's `~anthropic/claude-opus-latest` alias.
+xAI is supported as a fourth lineage when you name it. You can also name a model
+class directly — `opus`, `sonnet`, `fable`, `astra`, `sol`, `terra`, `gemini`, or
+`grok` — and the helper resolves the nickname to a current slug and its lineage:
 
 ```text
 Use request-pov to ask sol to challenge this migration plan.
 ```
 
 Model slugs can be changed with `POV_ANTHROPIC_MODEL`, `POV_OPENAI_MODEL`,
-`POV_XAI_MODEL`, or the helper's `--model` option. The helper refuses a target in
+`POV_GOOGLE_MODEL`, `POV_XAI_MODEL`, or the helper's `--model` option. The helper refuses a target in
 the same lineage as the calling agent unless you explicitly allow it, so a
 cross-lineage request cannot quietly become a self-review.
 
 Your agent states its own position before it asks, so you can see whether the
 outside reply changed it. For an open decision, it leaves its preference out of
-the question. To send the same question to two vendors, ask for two outside
-opinions:
+the question.
 
-```text
-Use request-pov to get two outside opinions on these three options.
+### Which reviewer is better?
+
+After a two-reviewer question, your agent says which reply was more useful and logs
+the verdict to `~/.config/request-pov/trial.jsonl`. The log holds model names, counts
+and fixed words, and has no field for the question or the replies. Tell your agent
+when you disagree; your verdict replaces its own. At 50 questions it tells you a
+review is due:
+
+```bash
+python3 request-pov/scripts/pov_trial.py summary
 ```
-
-The second reviewer defaults to Grok, or to Opus or Astra if Grok is the first.
-Each reviewer is a separate paid request.
 
 ## What leaves your machine
 
 The question and any context files you deliberately include are sent to
-OpenRouter and the selected model provider. The skill:
+OpenRouter and each selected model provider. The skill:
 
 - does not give the outside model access to your workspace;
 - blocks common credential patterns and credential-like files;
@@ -131,13 +139,14 @@ open [Agent Skills](https://agentskills.io/) format.
 
 ```bash
 python3 request-pov/scripts/test_request_pov.py
+python3 request-pov/scripts/test_pov_trial.py
 python3 request-pov/scripts/request_pov.py \
   --lineage anthropic \
   --prompt "Challenge this harmless test plan" \
   --dry-run
 ```
 
-Both commands are local and make no paid API request.
+These commands are local and make no paid API request.
 
 ## Install `agent-pr-review-link`
 

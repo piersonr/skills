@@ -24,10 +24,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      # Both commands are the ones the README documents for verifying an install.
-      # Neither contacts OpenRouter, so no credential is needed and no request is billed.
+      # These commands are the ones the README documents for verifying an install.
+      # None contacts OpenRouter, so no credential is needed and no request is billed.
       - name: Unit tests
-        run: python3 request-pov/scripts/test_request_pov.py
+        run: |
+          python3 request-pov/scripts/test_request_pov.py
+          python3 request-pov/scripts/test_pov_trial.py
       - name: Dry run
         run: |
           python3 request-pov/scripts/request_pov.py \

@@ -27,6 +27,7 @@ from typing import Any, Callable
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODELS = {
     "anthropic": "~anthropic/claude-opus-latest",
+    "google": "google/gemini-4-carbon",
     "openai": "openai/gpt-6.3-astra",
     "xai": "x-ai/grok-4.6",
 }
@@ -39,6 +40,7 @@ DEFAULT_MODELS = {
 MODEL_CLASSES = {
     "astra": {"slug": "openai/gpt-6.3-astra", "lineage": "openai"},
     "fable": {"slug": "~anthropic/claude-fable-latest", "lineage": "anthropic"},
+    "gemini": {"slug": "google/gemini-4-carbon", "lineage": "google"},
     "grok": {"slug": "x-ai/grok-4.6", "lineage": "xai"},
     "opus": {"slug": "~anthropic/claude-opus-latest", "lineage": "anthropic"},
     "sol": {"slug": "~openai/gpt-sol-latest", "lineage": "openai"},
@@ -48,12 +50,15 @@ MODEL_CLASSES = {
 MODEL_CLASS_MODELS = {name: entry["slug"] for name, entry in MODEL_CLASSES.items()}
 MODEL_ENV_VARS = {
     "anthropic": "POV_ANTHROPIC_MODEL",
+    "google": "POV_GOOGLE_MODEL",
     "openai": "POV_OPENAI_MODEL",
     "xai": "POV_XAI_MODEL",
 }
 MODEL_PREFIX_LINEAGES = {
     "~anthropic": "anthropic",
     "anthropic": "anthropic",
+    "~google": "google",
+    "google": "google",
     "~openai": "openai",
     "openai": "openai",
     "x-ai": "xai",

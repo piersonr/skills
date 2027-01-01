@@ -830,10 +830,12 @@ class RequestPovTests(PovFixture):
         self.assertEqual(0, status)
         self.assertEqual("~anthropic/claude-opus-latest", result["requested_model"])
 
-    def test_unspecified_models_default_to_latest_opus_and_astra(self) -> None:
+    def test_unspecified_models_use_each_lineage_default(self) -> None:
         for caller, target, expected in (
             ("openai", "anthropic", "~anthropic/claude-opus-latest"),
+            ("openai", "google", "google/gemini-4-carbon"),
             ("anthropic", "openai", "openai/gpt-6.3-astra"),
+            ("anthropic", "google", "google/gemini-4-carbon"),
         ):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, {}, clear=True):
                 status, stdout, _ = self.invoke(
@@ -842,6 +844,23 @@ class RequestPovTests(PovFixture):
                 )
                 self.assertEqual(0, status)
                 self.assertEqual(expected, json.loads(stdout)["requested_model"])
+
+    def test_google_lineage_override_class_and_conflicts(self) -> None:
+        base = ["--caller-lineage", "anthropic", "--prompt", "review this", "--dry-run", "--json"]
+        override = {"POV_GOOGLE_MODEL": "~google/gemini-neon-latest"}
+        for extra, environ, field, expected in (
+            (["--model-class", "gemini"], {}, "requested_model", "google/gemini-4-carbon"),
+            (["--lineage", "google"], override, "requested_model", "~google/gemini-neon-latest"),
+            (["--model-class", "gemini", "--lineage", "openai"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+            (["--lineage", "openai", "--model", "google/gemini-4-carbon"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+            (["--lineage", "xai", "--model", "~google/gemini-neon-latest"], {},
+             "diagnostic_code", "model_lineage_mismatch"),
+        ):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, environ, clear=False):
+                _status, stdout, _ = self.invoke([*base, *extra])
+                self.assertEqual(expected, json.loads(stdout)[field])
 
     def test_explicit_model_precedes_latest_default(self) -> None:
         for caller, target, model in (
